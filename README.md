@@ -108,16 +108,25 @@ docker run -p 10000:10000 hollowallet
 
 ### Render
 
-`render.yaml` defines a Docker web service named `hollowallet` on port `10000` with Tor enabled. Connect the repository to Render or adjust `deploy.ps1` with your `RENDER_API_KEY` and GitHub repository URL, then run:
+`render.yaml` defines a Docker web service named `hollowallet` on port `10000` with Tor enabled. The full-stack deployment (Express server + Tor daemon + frontend) is live at:
+
+- **https://hollowallet-s90m.onrender.com**
+
+The free Render plan spins down after inactivity, so the first request after idle may take 30–60 seconds. Connect the repository in Render for automatic deploys on push, or deploy with the Render CLI:
 
 ```powershell
-$env:RENDER_API_KEY = "rnd_..."
-./deploy.ps1
+render blueprints create --repo https://github.com/Capsterrr/hollowallet --branch master
 ```
+
+You can also adjust `deploy.ps1` with your `RENDER_API_KEY` and run it.
 
 ### Vercel
 
-`vercel.json` and the `.vercel/` configuration are included for static frontend deployment. Set any `VITE_*` variables in the Vercel project settings. Note that the Express privacy proxy and Tor integration require a Node/Docker host such as Render; static Vercel hosting serves the wallet UI only.
+The static frontend deployment is live at:
+
+- **https://hollowallet.vercel.app**
+
+`vercel.json` configures the Vite build. The `api/` directory provides lightweight serverless endpoints so the UI degrades gracefully: `/api/tor-status` reports privacy mode as inactive, and `/api/vpn/*` and `/api/proxy` return clear messages. Tor privacy routing requires the full Docker/Render deployment. Set any `VITE_*` variables in the Vercel project settings before building, then deploy with `vercel deploy --prod` or connect the Git repository to the Vercel project.
 
 ## Security Notes
 

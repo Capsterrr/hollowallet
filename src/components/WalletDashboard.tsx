@@ -108,6 +108,7 @@ import {
   isValidMnemonic,
   getSavedEtherscanApiKey,
   saveEtherscanApiKey,
+  apiUrl,
   type Transaction,
   type NFTItem,
   type SwapQuote,
@@ -3532,7 +3533,7 @@ export function WalletDashboard() {
                       setTogglingTor(true);
                       if (selectedVpn === 'none') {
                         try {
-                          const res = await fetch('/api/vpn/connect', {
+                          const res = await fetch(apiUrl('/api/vpn/connect'), {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ provider: 'tor' }),
@@ -3548,7 +3549,7 @@ export function WalletDashboard() {
                         }
                       } else {
                         try {
-                          await fetch('/api/vpn/disconnect', { method: 'POST' });
+                          await fetch(apiUrl('/api/vpn/disconnect'), { method: 'POST' });
                         } catch {
                           // allow toggling off even if server unreachable
                         }
