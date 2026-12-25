@@ -29,3 +29,6 @@ dist-ssr
 *.sw?
 
 .vercel
+
+# Deployment scripts (may contain API keys)
+deploy.ps1

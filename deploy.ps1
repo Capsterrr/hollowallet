@@ -1,13 +1,13 @@
 $headers = @{
-    "Authorization" = "Bearer d627d8be7563475d34c15ab333846e87"
+    "Authorization" = "Bearer $env:RENDER_API_KEY"
     "Content-Type" = "application/json"
 }
 
 $body = @{
     service = @{
-        name = "coinwallet"
+        name = "hollowallet"
         type = "web"
-        repo = "https://github.com/walikhan392/coinwallet"
+        repo = "https://github.com/Capsterrr/hollowallet"
         branch = "master"
         buildCommand = "npm install && npm run build"
         startCommand = "node server/index.js"

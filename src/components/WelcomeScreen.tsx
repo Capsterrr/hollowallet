@@ -1,60 +1,235 @@
-import { useState, useEffect } from 'react';
-import { 
-  Box, Container, Typography, Button, TextField, 
-  ToggleButton, ToggleButtonGroup, Alert, IconButton, InputAdornment,
-  Dialog, DialogTitle, DialogContent, DialogActions, Checkbox, FormControlLabel,
-  Card, Chip, Divider
+import { useState, useEffect, useCallback } from 'react';
+import {
+  Box,
+  Container,
+  Typography,
+  Button,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
+  Alert,
+  IconButton,
+  InputAdornment,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  Checkbox,
+  FormControlLabel,
+  Card,
+  Select,
+  MenuItem,
+  InputLabel,
+  FormControl,
 } from '@mui/material';
-import { 
-  Wallet as WalletIcon, Key as KeyIcon, Visibility, VisibilityOff,
-  Warning, Lock, Pin, Shield, Security, VerifiedUser,
-  Google, Apple, Extension
+import {
+  Key as KeyIcon,
+  Visibility,
+  VisibilityOff,
+  Pin,
+  HighlightOff,
+  Casino,
+  ContentCopy,
+  Check,
 } from '@mui/icons-material';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useWallet } from '../context/WalletContext';
-import { CHAINS, generateMnemonic, walletFromMnemonic } from '../utils/crypto';
+import { useWallet } from '../context/useWallet';
+import {
+  generateMnemonic,
+  walletFromMnemonic,
+  deriveBIP85Seed,
+  reconstructMnemonic,
+  isValidMnemonic,
+} from '../utils/crypto';
+import {
+  COLORS,
+  pageBackground,
+  dialogPaperSx,
+  orangeButtonSx,
+  softButtonSx,
+  selectSx,
+} from '../theme';
+import { HolloBrand } from './HolloLogo';
+
+const EMOJIS = ['🛡️', '🧅', '🔑', '🔐', '🦁', '🦅', '🍀', '🌌', '🌋', '🛸', '🪐', '🦉'];
+
+function createShuffledKeypad(): number[] {
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+  const rand = new Uint32Array(numbers.length);
+  crypto.getRandomValues(rand);
+  for (let i = numbers.length - 1; i > 0; i--) {
+    const j = rand[i] % (i + 1);
+    [numbers[i], numbers[j]] = [numbers[j], numbers[i]];
+  }
+  return numbers;
+}
+
+interface PendingImportPayload {
+  kind: 'mnemonic' | 'privateKey';
+  value: string;
+  derivationPath?: string;
+}
 
 export function WelcomeScreen() {
+  const {
+    importWallet,
+    importFromPrivateKey,
+    unlockWallet,
+    setupPin,
+    wipeAllData,
+    isLoading,
+    error,
+    isLocked,
+    hasPinConfigured,
+    clearError,
+  } = useWallet();
+
   const [showImport, setShowImport] = useState(false);
-  const [importMethod, setImportMethod] = useState<'mnemonic' | 'privateKey'>('mnemonic');
+  const [importMethod, setImportMethod] = useState<'mnemonic' | 'privateKey' | 'shamir'>('mnemonic');
   const [input, setInput] = useState('');
   const [showPrivateKey, setShowPrivateKey] = useState(false);
+
+  // Custom Derivation Path
+  const [useCustomPath, setUseCustomPath] = useState(false);
+  const [customPath, setCustomPath] = useState("m/44'/60'/0'/0/0");
+
+  // Wallet Creation Options
+  const [createType, setCreateType] = useState<'standard' | 'bip85'>('standard');
+  const [wordCount, setWordCount] = useState<12 | 24>(12);
+  const [bip85Index, setBip85Index] = useState(0);
+  const [bip85MasterInput, setBip85MasterInput] = useState('');
+
+  // Shamir Secret Recovery State
+  const [sssShare1, setSssShare1] = useState('');
+  const [sssShare2, setSssShare2] = useState('');
+  const [reconstructedSeed, setReconstructedSeed] = useState('');
+
+  // PIN and Setup States
   const [showSeedPhrase, setShowSeedPhrase] = useState(false);
   const [showPinSetup, setShowPinSetup] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  const [duressPin, setDuressPin] = useState('');
   const [pinError, setPinError] = useState('');
-  const [seedPhraseConfirmed, setSeedPhraseConfirmed] = useState(false);
-  const [newWalletData, setNewWalletData] = useState<{ address: string; mnemonic: string; privateKey: string } | null>(null);
-  const { importWallet, importFromPrivateKey, isLoading, error } = useWallet();
 
-  useEffect(() => {
-    const savedPin = localStorage.getItem('walletPin');
-    if (savedPin) {
-      setShowPinSetup(true);
-    }
+  // Anti-phishing details
+  const [phishEmoji, setPhishEmoji] = useState(() => localStorage.getItem('antiPhishEmoji') || '🛡️');
+  const [phishPhrase, setPhishPhrase] = useState(() => localStorage.getItem('antiPhishPhrase') || '');
+
+  // Seed backup & verification quiz
+  const [seedCopied, setSeedCopied] = useState(false);
+  const [seedPhraseConfirmed, setSeedPhraseConfirmed] = useState(false);
+  const [verifyIndices, setVerifyIndices] = useState<[number, number]>([0, 1]);
+  const [verifyWords, setVerifyWords] = useState<[string, string]>(['', '']);
+  const [newWalletData, setNewWalletData] = useState<{
+    address: string;
+    mnemonic: string;
+    privateKey: string;
+  } | null>(null);
+  const [pendingImport, setPendingImport] = useState<PendingImportPayload | null>(null);
+
+  // Keypad Shuffling state
+  const [keypadOrder, setKeypadOrder] = useState<number[]>(() => createShuffledKeypad());
+
+  const handleUnlock = useCallback(
+    async (overridePin?: string) => {
+      const pinToSubmit = overridePin ?? pin;
+      if (pinToSubmit.length < 4) return;
+      const success = await unlockWallet(pinToSubmit);
+      if (!success) {
+        setPinError('Incorrect PIN');
+        setPin('');
+        setKeypadOrder(createShuffledKeypad());
+      } else {
+        setPin('');
+        setPinError('');
+      }
+    },
+    [pin, unlockWallet]
+  );
+
+  const handleKeypadPress = useCallback(
+    (num: number) => {
+      setPinError('');
+      setPin((prev) => {
+        if (prev.length >= 6) return prev;
+        const next = prev + num;
+        if (next.length === 6 && isLocked) {
+          void handleUnlock(next);
+        }
+        return next;
+      });
+    },
+    [isLocked, handleUnlock]
+  );
+
+  const handleKeypadDelete = useCallback(() => {
+    setPin((prev) => prev.slice(0, -1));
   }, []);
 
-  const handleCreateWallet = () => {
-    const mnemonic = generateMnemonic();
-    const walletData = walletFromMnemonic(mnemonic);
-    setNewWalletData({
-      address: walletData.address,
-      mnemonic: mnemonic,
-      privateKey: walletData.privateKey
-    });
-    setShowSeedPhrase(true);
+  // Desktop keyboard support when locked
+  useEffect(() => {
+    if (!isLocked || showResetConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key >= '0' && e.key <= '9') {
+        handleKeypadPress(Number(e.key));
+      } else if (e.key === 'Backspace') {
+        handleKeypadDelete();
+      } else if (e.key === 'Enter') {
+        void handleUnlock();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLocked, showResetConfirm, handleKeypadPress, handleKeypadDelete, handleUnlock]);
+
+  const prepareSeedVerification = (mnemonic: string) => {
+    const words = mnemonic.trim().split(/\s+/);
+    const idxA = Math.floor(Math.random() * Math.max(1, Math.floor(words.length / 2)));
+    const idxB =
+      Math.floor(words.length / 2) +
+      Math.floor(Math.random() * Math.max(1, words.length - Math.floor(words.length / 2)));
+    setVerifyIndices([idxA, Math.min(words.length - 1, idxB)]);
+    setVerifyWords(['', '']);
+    setSeedPhraseConfirmed(false);
+    setSeedCopied(false);
   };
 
-  const handleImport = () => {
-    if (importMethod === 'mnemonic') {
-      importWallet(input);
-    } else {
-      importFromPrivateKey(input);
+  const handleCreateWallet = async () => {
+    setPinError('');
+    clearError();
+    try {
+      let mnemonic = '';
+      if (createType === 'standard') {
+        mnemonic = generateMnemonic(wordCount);
+      } else {
+        if (!bip85MasterInput.trim()) {
+          setPinError('Enter a parent BIP-39 mnemonic or 64-char hex master key');
+          return;
+        }
+        mnemonic = await deriveBIP85Seed(bip85MasterInput, bip85Index, wordCount);
+      }
+
+      const walletData = walletFromMnemonic(mnemonic);
+      setNewWalletData({
+        address: walletData.address,
+        mnemonic: walletData.mnemonic || mnemonic,
+        privateKey: walletData.privateKey,
+      });
+      prepareSeedVerification(mnemonic);
+
+      if (hasPinConfigured) {
+        setShowSeedPhrase(true);
+      } else {
+        setShowPinSetup(true);
+      }
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : 'Generation failed');
     }
   };
 
-  const handleSetupPin = () => {
+  const handleSetupPinAndContinue = async () => {
     if (pin.length < 4) {
       setPinError('PIN must be at least 4 digits');
       return;
@@ -63,471 +238,1073 @@ export function WelcomeScreen() {
       setPinError('PINs do not match');
       return;
     }
-    localStorage.setItem('walletPin', pin);
-    localStorage.setItem('pinRequired', 'true');
-    setShowPinSetup(false);
+    if (duressPin && duressPin.length < 4) {
+      setPinError('Duress PIN must be at least 4 digits if provided');
+      return;
+    }
+    if (duressPin && duressPin === pin) {
+      setPinError('Duress PIN cannot be the same as Master PIN');
+      return;
+    }
+
+    localStorage.setItem('antiPhishEmoji', phishEmoji);
+    localStorage.setItem('antiPhishPhrase', phishPhrase.trim() || 'Secure Session');
+
+    await setupPin(pin, duressPin || undefined);
+
     setPin('');
     setConfirmPin('');
+    setDuressPin('');
     setPinError('');
-  };
+    setShowPinSetup(false);
 
-  const handleConfirmSeedPhrase = () => {
-    if (newWalletData) {
-      importWallet(newWalletData.mnemonic);
-      setShowSeedPhrase(false);
-      setNewWalletData(null);
-      setSeedPhraseConfirmed(false);
-      const savedPin = localStorage.getItem('walletPin');
-      if (!savedPin) {
-        setShowPinSetup(true);
+    if (pendingImport) {
+      try {
+        if (pendingImport.kind === 'mnemonic') {
+          await importWallet(pendingImport.value, undefined, pendingImport.derivationPath);
+        } else {
+          await importFromPrivateKey(pendingImport.value);
+        }
+        setPendingImport(null);
+      } catch (e) {
+        setPinError(e instanceof Error ? e.message : 'Import failed');
       }
+      return;
+    }
+
+    if (newWalletData) {
+      setShowSeedPhrase(true);
     }
   };
 
-  const isLocked = localStorage.getItem('locked') === 'true' && localStorage.getItem('walletPin');
+  const handleConfirmSeedPhrase = async () => {
+    if (!newWalletData) return;
+    const words = newWalletData.mnemonic.trim().split(/\s+/);
+    const expectedA = words[verifyIndices[0]]?.toLowerCase();
+    const expectedB = words[verifyIndices[1]]?.toLowerCase();
+    if (
+      verifyWords[0].trim().toLowerCase() !== expectedA ||
+      verifyWords[1].trim().toLowerCase() !== expectedB
+    ) {
+      setPinError(
+        `Please enter the matching words for #${verifyIndices[0] + 1} and #${verifyIndices[1] + 1} to verify backup`
+      );
+      return;
+    }
+
+    try {
+      await importWallet(newWalletData.mnemonic, undefined, useCustomPath ? customPath : undefined);
+      setShowSeedPhrase(false);
+      setNewWalletData(null);
+      setSeedPhraseConfirmed(false);
+      setPinError('');
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : 'Failed to activate wallet');
+    }
+  };
+
+  const handleImport = async () => {
+    setPinError('');
+    clearError();
+
+    let payload: PendingImportPayload | null = null;
+    try {
+      if (importMethod === 'mnemonic') {
+        const cleaned = input.trim().toLowerCase().replace(/\s+/g, ' ');
+        if (!isValidMnemonic(cleaned)) {
+          setPinError('Invalid 12 or 24-word BIP-39 mnemonic phrase');
+          return;
+        }
+        payload = {
+          kind: 'mnemonic',
+          value: cleaned,
+          derivationPath: useCustomPath ? customPath : undefined,
+        };
+      } else if (importMethod === 'privateKey') {
+        const trimmed = input.trim();
+        const hex = trimmed.startsWith('0x') ? trimmed.slice(2) : trimmed;
+        if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+          setPinError('Private key must be a 64-character hex string');
+          return;
+        }
+        payload = { kind: 'privateKey', value: trimmed };
+      } else if (importMethod === 'shamir') {
+        if (!reconstructedSeed || !isValidMnemonic(reconstructedSeed)) {
+          setPinError('Please reconstruct a valid mnemonic phrase first');
+          return;
+        }
+        payload = {
+          kind: 'mnemonic',
+          value: reconstructedSeed,
+          derivationPath: useCustomPath ? customPath : undefined,
+        };
+      }
+
+      if (!payload) return;
+
+      if (!hasPinConfigured) {
+        setPendingImport(payload);
+        setShowPinSetup(true);
+        return;
+      }
+
+      if (payload.kind === 'mnemonic') {
+        await importWallet(payload.value, undefined, payload.derivationPath);
+      } else {
+        await importFromPrivateKey(payload.value);
+      }
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : 'Import failed');
+    }
+  };
+
+  const handleShamirReconstruct = () => {
+    setPinError('');
+    try {
+      const phrase = reconstructMnemonic([sssShare1.trim(), sssShare2.trim()]);
+      setReconstructedSeed(phrase);
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : 'Reconstruction failed. Verify share hex strings.');
+    }
+  };
+
+  const savedAntiPhishEmoji = localStorage.getItem('antiPhishEmoji') || '🛡️';
+  const savedAntiPhishPhrase = localStorage.getItem('antiPhishPhrase') || 'Secure Session';
 
   if (isLocked) {
     return (
       <Box
         sx={{
           minHeight: '100vh',
-          background: 'linear-gradient(135deg, #0D1117 0%, #161B22 50%, #1C2128 100%)',
+          background: pageBackground,
+          color: COLORS.text,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
           py: 4,
           px: 2,
+          position: 'relative',
+          overflow: 'hidden',
         }}
       >
-        <Container maxWidth="sm">
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-          >
-            <Box sx={{ textAlign: 'center', mb: 5 }}>
-              <motion.div
-                initial={{ scale: 0 }}
-                animate={{ scale: 1 }}
-                transition={{ type: 'spring', duration: 0.5 }}
-              >
-                <Box
+        <Box
+          aria-hidden="true"
+          sx={{
+            position: 'absolute',
+            width: 420,
+            height: 420,
+            borderRadius: '50%',
+            top: -180,
+            right: -120,
+            background: 'radial-gradient(circle, rgba(241, 102, 43, 0.24) 0%, rgba(241, 102, 43, 0) 68%)',
+            pointerEvents: 'none',
+          }}
+        />
+        <Container maxWidth="xs" sx={{ position: 'relative', zIndex: 1 }}>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}>
+            <Box sx={{ display: 'flex', justifyContent: 'center', mb: 2.5 }}>
+              <HolloBrand size={46} />
+            </Box>
+            <Box
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 1.5,
+                background: 'rgba(29, 46, 94, 0.72)',
+                border: `1px solid ${COLORS.border}`,
+                borderRadius: '999px',
+                py: 1,
+                px: 2.5,
+                mb: 3.5,
+                boxShadow: '0 10px 30px rgba(3, 8, 24, 0.28)',
+                width: 'fit-content',
+                mx: 'auto',
+              }}
+            >
+              <Typography sx={{ fontSize: '1.5rem', lineHeight: 1 }}>{savedAntiPhishEmoji}</Typography>
+              <Box sx={{ textAlign: 'left' }}>
+                <Typography
+                  variant="caption"
                   sx={{
-                    width: 100,
-                    height: 100,
-                    borderRadius: '50%',
-                    background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #A855F7 100%)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    mb: 3,
-                    boxShadow: '0 20px 60px rgba(99, 102, 241, 0.4)',
-                    animation: 'pulse 2s infinite',
-                    '@keyframes pulse': {
-                      '0%, 100%': { boxShadow: '0 20px 60px rgba(99, 102, 241, 0.4)' },
-                      '50%': { boxShadow: '0 20px 80px rgba(99, 102, 241, 0.6)' },
-                    },
+                    color: COLORS.muted,
+                    display: 'block',
+                    fontSize: '0.64rem',
+                    fontWeight: 700,
+                    letterSpacing: '0.12em',
+                    textTransform: 'uppercase',
                   }}
                 >
-                  <Lock sx={{ fontSize: 50, color: '#fff' }} />
-                </Box>
-              </motion.div>
-              <Typography variant="h3" sx={{ fontWeight: 700, color: '#fff', mb: 1 }}>
-                CoinWallet
+                  Anti-Phish Verification
+                </Typography>
+                <Typography variant="body2" sx={{ color: COLORS.text, fontWeight: 700, fontSize: '0.82rem' }}>
+                  {savedAntiPhishPhrase}
+                </Typography>
+              </Box>
+            </Box>
+
+            <Box sx={{ textAlign: 'center', mb: 3 }}>
+              <Typography variant="h4" sx={{ fontWeight: 800, color: COLORS.text, mb: 1 }}>
+                Welcome Back
               </Typography>
-              <Typography variant="h5" sx={{ color: '#8B949E', mb: 2 }}>
-                Wallet Locked
-              </Typography>
-              <Typography variant="body1" sx={{ color: '#6E7681' }}>
-                Enter your PIN to unlock
+              <Typography variant="body2" sx={{ color: COLORS.muted }}>
+                Enter your 4-6 digit PIN to decrypt keys
               </Typography>
             </Box>
 
-            <Card sx={{ background: 'rgba(22, 27, 34, 0.8)', backdropFilter: 'blur(20px)', borderRadius: '24px', border: '1px solid rgba(48, 54, 61, 0.5)', p: 4 }}>
-              <TextField
-                type="password"
-                value={pin}
-                onChange={(e) => setPin(e.target.value)}
-                placeholder="Enter PIN"
-                fullWidth
-                inputProps={{ maxLength: 6, style: { textAlign: 'center', letterSpacing: '0.5rem', fontSize: '1.5rem' } }}
-                sx={{
-                  '& .MuiOutlinedInput-root': {
-                    borderRadius: '16px',
-                    background: 'rgba(13, 17, 23, 0.6)',
-                    '& fieldset': { borderColor: 'rgba(48, 54, 61, 0.5)' },
-                  },
-                  '& .MuiInputBase-input': { color: '#fff', py: 2 },
-                }}
-              />
-              {pinError && (
-                <Alert severity="error" sx={{ mt: 2, borderRadius: '12px' }}>{pinError}</Alert>
+            <Card
+              sx={{
+                background: 'linear-gradient(180deg, rgba(29, 46, 94, 0.94) 0%, rgba(21, 35, 71, 0.96) 100%)',
+                backdropFilter: 'blur(20px)',
+                borderRadius: '28px',
+                border: `1px solid ${COLORS.border}`,
+                boxShadow: '0 24px 60px rgba(2, 6, 20, 0.5)',
+                p: { xs: 2.5, sm: 3.25 },
+              }}
+            >
+              <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1.5, my: 2 }}>
+                {[0, 1, 2, 3, 4, 5].map((idx) => (
+                  <Box
+                    key={idx}
+                    sx={{
+                      width: 16,
+                      height: 16,
+                      borderRadius: '50%',
+                      background:
+                        pin.length > idx
+                          ? 'linear-gradient(135deg, #8FA9FF, #6E8DF3)'
+                          : 'rgba(143, 169, 255, 0.22)',
+                      border: pin.length > idx ? 'none' : '1px solid rgba(143, 169, 255, 0.19)',
+                      boxShadow: pin.length > idx ? '0 0 10px rgba(143, 169, 255, 0.40)' : 'none',
+                      transition: 'all 0.2s ease',
+                    }}
+                  />
+                ))}
+              </Box>
+
+              {(pinError || error) && (
+                <Alert
+                  severity="error"
+                  sx={{
+                    mb: 2,
+                    borderRadius: '12px',
+                    background: 'rgba(255, 125, 136, 0.1)',
+                    border: '1px solid rgba(255, 125, 136, 0.2)',
+                    color: '#FF7D88',
+                  }}
+                >
+                  {pinError || error}
+                </Alert>
               )}
+
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 1.25, justifyContent: 'center' }}>
+                {keypadOrder.map((num) => (
+                  <Button
+                    key={num}
+                    onClick={() => handleKeypadPress(num)}
+                    sx={{
+                      py: 1.9,
+                      fontSize: '1.45rem',
+                      fontWeight: 700,
+                      color: COLORS.text,
+                      borderRadius: '18px',
+                      background: 'rgba(143, 169, 255, 0.08)',
+                      border: `1px solid ${COLORS.border}`,
+                      transition: 'all 0.15s ease',
+                      '&:hover': {
+                        background: 'rgba(241, 102, 43, 0.16)',
+                        borderColor: 'rgba(241, 102, 43, 0.5)',
+                        transform: 'translateY(-1px)',
+                      },
+                      '&:active': { transform: 'scale(0.96)' },
+                    }}
+                  >
+                    {num}
+                  </Button>
+                ))}
+                <Button
+                  onClick={() => setPin('')}
+                  sx={{ color: COLORS.red, fontSize: '0.88rem', borderRadius: '18px', textTransform: 'none', fontWeight: 700 }}
+                >
+                  Clear
+                </Button>
+                <IconButton
+                  onClick={handleKeypadDelete}
+                  aria-label="Delete digit"
+                  sx={{
+                    color: COLORS.muted,
+                    background: 'rgba(143, 169, 255, 0.06)',
+                    border: `1px solid ${COLORS.border}`,
+                    borderRadius: '18px',
+                    py: 1.6,
+                    '&:hover': { color: COLORS.text, background: 'rgba(143, 169, 255, 0.12)' },
+                  }}
+                >
+                  <HighlightOff />
+                </IconButton>
+              </Box>
+
               <Button
-                onClick={() => {
-                  const savedPin = localStorage.getItem('walletPin');
-                  if (pin === savedPin) {
-                    localStorage.removeItem('locked');
-                    window.location.reload();
-                  } else {
-                    setPinError('Incorrect PIN');
-                  }
-                }}
+                onClick={() => void handleUnlock()}
+                disabled={pin.length < 4 || isLoading}
                 fullWidth
                 variant="contained"
-                size="large"
-                sx={{
-                  mt: 3,
-                  py: 2,
-                  borderRadius: '16px',
-                  background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)',
-                  fontSize: '1.1rem',
-                  fontWeight: 600,
-                }}
+                sx={{ ...orangeButtonSx, mt: 2.5, py: 1.7, fontSize: '1rem' }}
               >
-                Unlock Wallet
+                {isLoading ? 'Decrypting...' : 'Unlock Secure Session'}
+              </Button>
+
+              <Button
+                onClick={() => setShowResetConfirm(true)}
+                fullWidth
+                sx={{ mt: 1.25, color: COLORS.muted, fontSize: '0.78rem', textTransform: 'none' }}
+              >
+                Forgot PIN? Reset local vault &amp; restore from seed
               </Button>
             </Card>
           </motion.div>
         </Container>
+
+        <Dialog
+          open={showResetConfirm}
+          onClose={() => setShowResetConfirm(false)}
+          maxWidth="xs"
+          fullWidth
+          PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
+        >
+          <DialogTitle sx={{ color: '#FF7D88', fontWeight: 700 }}>Reset Encrypted Vault?</DialogTitle>
+          <DialogContent>
+            <Alert severity="warning" sx={{ borderRadius: '12px', mb: 2 }}>
+              This removes all locally stored encrypted wallets and PIN hashes from this browser. Make sure you have your
+              12/24-word seed phrase or private key backed up before continuing.
+            </Alert>
+          </DialogContent>
+          <DialogActions sx={{ p: 2.5 }}>
+            <Button onClick={() => setShowResetConfirm(false)} sx={{ color: '#8D9EC9' }}>
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                wipeAllData();
+                setShowResetConfirm(false);
+                setPin('');
+                setPinError('');
+              }}
+              color="error"
+              variant="contained"
+              sx={{ borderRadius: '12px' }}
+            >
+              Wipe &amp; Reset Vault
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Box>
     );
   }
+
+  const displayError = pinError || error;
+  const seedWordsList = newWalletData ? newWalletData.mnemonic.trim().split(/\s+/) : [];
 
   return (
     <Box
       sx={{
         minHeight: '100vh',
-        background: 'linear-gradient(135deg, #0D1117 0%, #161B22 50%, #1C2128 100%)',
+        background: pageBackground,
+        color: COLORS.text,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        py: 6,
+        py: { xs: 4, sm: 6 },
         px: 2,
         position: 'relative',
-        overflow: 'hidden',
-        '&::before': {
-          content: '""',
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: 'radial-gradient(circle at 20% 20%, rgba(129, 140, 248, 0.15) 0%, transparent 50%), radial-gradient(circle at 80% 80%, rgba(167, 139, 250, 0.1) 0%, transparent 50%)',
-          pointerEvents: 'none',
-        },
-        '&::after': {
-          content: '""',
-          position: 'absolute',
-          top: '20%',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          width: 600,
-          height: 600,
-          background: 'radial-gradient(circle, rgba(99, 102, 241, 0.1) 0%, transparent 70%)',
-          pointerEvents: 'none',
-        },
+        overflowY: 'auto',
+        overflowX: 'hidden',
       }}
     >
-      <Container maxWidth="sm">
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5 }}
-        >
-          <Box sx={{ textAlign: 'center', mb: 6 }}>
-            <motion.div
-              initial={{ scale: 0, rotate: -180 }}
-              animate={{ scale: 1, rotate: 0 }}
-              transition={{ duration: 0.8, type: 'spring' }}
-            >
-              <Box
-                sx={{
-                  width: 100,
-                  height: 100,
-                  borderRadius: '30px',
-                  background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #A855F7 100%)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  mb: 3,
-                  boxShadow: '0 30px 60px rgba(99, 102, 241, 0.4)',
-                  animation: 'float 3s ease-in-out infinite',
-                  '@keyframes float': {
-                    '0%, 100%': { transform: 'translateY(0)' },
-                    '50%': { transform: 'translateY(-10px)' },
-                  },
-                }}
-              >
-                <WalletIcon sx={{ fontSize: 50, color: '#fff' }} />
-              </Box>
-            </motion.div>
-            
-            <Typography 
-              variant="h2" 
-              sx={{ 
-                fontWeight: 700, 
-                color: '#fff',
-                mb: 1,
-                background: 'linear-gradient(135deg, #fff 0%, #A5B4FC 100%)',
-                backgroundClip: 'text',
-                WebkitBackgroundClip: 'text',
-                WebkitTextFillColor: 'transparent',
-              }}
-            >
-              CoinWallet
-            </Typography>
-            <Typography variant="h6" sx={{ color: '#8B949E', mb: 1 }}>
-              The most trusted multi-chain wallet
-            </Typography>
-            <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1, mt: 2 }}>
-              <Chip icon={<Shield sx={{ fontSize: 14 }} />} label="Bank-grade Security" size="small" sx={{ background: 'rgba(34,197,94,0.2)', color: '#4ADE80' }} />
-              <Chip icon={<Security sx={{ fontSize: 14 }} />} label="Non-Custodial" size="small" sx={{ background: 'rgba(99,102,241,0.2)', color: '#A5B4FC' }} />
-              <Chip icon={<VerifiedUser sx={{ fontSize: 14 }} />} label="Open Source" size="small" sx={{ background: 'rgba(168,85,247,0.2)', color: '#C084FC' }} />
+      <Box
+        aria-hidden="true"
+        sx={{
+          position: 'absolute',
+          width: 520,
+          height: 520,
+          borderRadius: '50%',
+          top: -240,
+          left: -140,
+          background: 'radial-gradient(circle, rgba(143, 169, 255, 0.22) 0%, rgba(143, 169, 255, 0) 68%)',
+          pointerEvents: 'none',
+        }}
+      />
+      <Box
+        aria-hidden="true"
+        sx={{
+          position: 'absolute',
+          width: 440,
+          height: 440,
+          borderRadius: '50%',
+          bottom: -200,
+          right: -140,
+          background: 'radial-gradient(circle, rgba(241, 102, 43, 0.22) 0%, rgba(241, 102, 43, 0) 68%)',
+          pointerEvents: 'none',
+        }}
+      />
+      <Container maxWidth="sm" sx={{ position: 'relative', zIndex: 1 }}>
+        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }}>
+          <Box sx={{ textAlign: 'center', mb: 3.5 }}>
+            <Box sx={{ display: 'inline-flex', mb: 2 }}>
+              <HolloBrand size={64} />
             </Box>
+            <Typography variant="h5" sx={{ fontWeight: 800, color: COLORS.text, mb: 0.5 }}>
+              Your keys. Your crypto.
+            </Typography>
+            <Typography variant="body2" sx={{ color: COLORS.muted }}>
+              Private, non-custodial multi-chain wallet
+            </Typography>
           </Box>
 
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5, delay: 0.2 }}
+          <Card
+            sx={{
+              background: 'linear-gradient(180deg, rgba(29, 46, 94, 0.94) 0%, rgba(21, 35, 71, 0.96) 100%)',
+              backdropFilter: 'blur(20px)',
+              borderRadius: '28px',
+              border: `1px solid ${COLORS.border}`,
+              p: { xs: 2.5, sm: 3.5 },
+              boxShadow: '0 24px 60px rgba(2, 6, 20, 0.5)',
+            }}
           >
-            <Card sx={{ background: 'rgba(22, 27, 34, 0.8)', backdropFilter: 'blur(20px)', borderRadius: '24px', border: '1px solid rgba(48, 54, 61, 0.5)', p: 4, boxShadow: '0 20px 60px rgba(0, 0, 0, 0.4)' }}>
-              <AnimatePresence mode="wait">
-                {!showImport ? (
-                  <motion.div
-                    key="create"
-                    initial={{ opacity: 0, x: -20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: 20 }}
-                  >
-                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <Button
-                        onClick={handleCreateWallet}
-                        disabled={isLoading}
-                        variant="contained"
-                        size="large"
-                        startIcon={<WalletIcon />}
-                        fullWidth
-                        sx={{
-                          py: 2.5,
-                          borderRadius: '16px',
-                          background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)',
-                          fontSize: '1.1rem',
-                          fontWeight: 600,
-                          textTransform: 'none',
-                          boxShadow: '0 8px 24px rgba(99, 102, 241, 0.4)',
-                          transition: 'all 0.3s ease',
-                          '&:hover': {
-                            transform: 'translateY(-2px)',
-                            boxShadow: '0 12px 32px rgba(99, 102, 241, 0.5)',
-                          },
-                        }}
-                      >
-                        Create New Wallet
-                      </Button>
-
-                      <Button
-                        onClick={() => setShowImport(true)}
-                        variant="outlined"
-                        size="large"
-                        startIcon={<KeyIcon />}
-                        fullWidth
-                        sx={{
-                          py: 2.5,
-                          borderRadius: '16px',
-                          borderColor: 'rgba(139, 148, 158, 0.3)',
-                          color: '#C9D1D9',
-                          fontSize: '1.1rem',
-                          fontWeight: 600,
-                          textTransform: 'none',
-                          '&:hover': {
-                            borderColor: '#8B5CF6',
-                            background: 'rgba(139, 92, 246, 0.1)',
-                          },
-                        }}
-                      >
-                        Import Existing Wallet
-                      </Button>
-
-                      <Divider sx={{ my: 1, color: '#6E7681' }}>
-                        <Typography variant="caption" sx={{ color: '#6E7681' }}>OR CONNECT WITH</Typography>
-                      </Divider>
-
-                      <Box sx={{ display: 'flex', gap: 2 }}>
-                        <Button
-                          fullWidth
-                          variant="outlined"
-                          startIcon={<Google />}
-                          sx={{
-                            py: 2,
-                            borderRadius: '16px',
-                            borderColor: 'rgba(139, 148, 158, 0.3)',
-                            color: '#fff',
-                            '&:hover': { borderColor: '#EA4335', background: 'rgba(234,67,53,0.1)' },
-                          }}
-                        >
-                          Google
-                        </Button>
-                        <Button
-                          fullWidth
-                          variant="outlined"
-                          startIcon={<Apple />}
-                          sx={{
-                            py: 2,
-                            borderRadius: '16px',
-                            borderColor: 'rgba(139, 148, 158, 0.3)',
-                            color: '#fff',
-                            '&:hover': { borderColor: '#fff', background: 'rgba(255,255,255,0.1)' },
-                          }}
-                        >
-                          Apple
-                        </Button>
-                      </Box>
-
-                      <Button
-                        fullWidth
-                        variant="outlined"
-                        startIcon={<Extension />}
-                        sx={{
-                          py: 2,
-                          borderRadius: '16px',
-                          borderColor: 'rgba(139, 148, 158, 0.3)',
-                          color: '#fff',
-                          '&:hover': { borderColor: '#F59E0B', background: 'rgba(245,158,11,0.1)' },
-                        }}
-                      >
-                        WalletConnect
-                      </Button>
-                    </Box>
-                  </motion.div>
-                ) : (
-                  <motion.div
-                    key="import"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                  >
-                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <AnimatePresence mode="wait">
+              {!showImport ? (
+                <motion.div
+                  key="create"
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                >
+                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
+                    <Box
+                      sx={{
+                        background: 'rgba(8, 17, 41, 0.34)',
+                        p: 2,
+                        borderRadius: '16px',
+                        border: '1px solid rgba(143, 169, 255, 0.07)',
+                      }}
+                    >
+                      <Typography variant="caption" sx={{ color: '#8D9EC9', fontWeight: 'bold', mb: 1.5, display: 'block' }}>
+                        Choose Generation Method
+                      </Typography>
                       <ToggleButtonGroup
-                        value={importMethod}
+                        value={createType}
                         exclusive
-                        onChange={(_, v) => v && setImportMethod(v)}
+                        onChange={(_, v) => v && setCreateType(v)}
                         fullWidth
                         sx={{
+                          mb: 2,
                           '& .MuiToggleButton-root': {
-                            py: 2,
-                            borderRadius: '12px !important',
-                            border: '1px solid rgba(48, 54, 61, 0.5)',
-                            color: '#8B949E',
+                            py: 1,
+                            fontSize: '0.8rem',
+                            color: '#8D9EC9',
                             textTransform: 'none',
                             fontWeight: 600,
+                            border: '1px solid rgba(143, 169, 255, 0.16)',
                             '&.Mui-selected': {
-                              background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)',
-                              color: '#fff',
-                              borderColor: 'transparent',
+                              background: 'rgba(143, 169, 255, 0.22)',
+                              color: '#B9CBFF',
+                              borderColor: '#8FA9FF',
                             },
                           },
                         }}
                       >
-                        <ToggleButton value="mnemonic">Seed Phrase</ToggleButton>
-                        <ToggleButton value="privateKey">Private Key</ToggleButton>
+                        <ToggleButton value="standard">Standard BIP-39 Mnemonic</ToggleButton>
+                        <ToggleButton value="bip85">BIP-85 Child Seed</ToggleButton>
                       </ToggleButtonGroup>
 
+                      <FormControl fullWidth size="small" sx={{ mb: createType === 'bip85' ? 1.5 : 0 }}>
+                        <InputLabel sx={{ color: '#8D9EC9' }}>Mnemonic Word Count</InputLabel>
+                        <Select
+                          value={wordCount}
+                          label="Mnemonic Word Count"
+                          onChange={(e) => setWordCount(e.target.value as 12 | 24)}
+                          sx={selectSx}
+                        >
+                          <MenuItem value={12}>12 Words (128-bit entropy)</MenuItem>
+                          <MenuItem value={24}>24 Words (256-bit entropy)</MenuItem>
+                        </Select>
+                      </FormControl>
+
+                      {createType === 'bip85' && (
+                        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+                          <TextField
+                            label="Parent BIP-39 Mnemonic or 64-char Master Hex"
+                            type="password"
+                            size="small"
+                            value={bip85MasterInput}
+                            onChange={(e) => setBip85MasterInput(e.target.value)}
+                            fullWidth
+                            placeholder="Enter master mnemonic or 64-char hex key"
+                            sx={{
+                              '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                              '& .MuiInputBase-input': { color: '#fff' },
+                              '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                            }}
+                          />
+                          <TextField
+                            label="BIP-85 Child Index"
+                            type="number"
+                            size="small"
+                            value={bip85Index}
+                            onChange={(e) => setBip85Index(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                            fullWidth
+                            sx={{
+                              '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                              '& .MuiInputBase-input': { color: '#fff' },
+                              '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                            }}
+                          />
+                        </Box>
+                      )}
+                    </Box>
+
+                    {displayError && (
+                      <Alert severity="error" sx={{ borderRadius: '12px' }}>
+                        {displayError}
+                      </Alert>
+                    )}
+
+                    <Button
+                      onClick={() => void handleCreateWallet()}
+                      disabled={isLoading}
+                      variant="contained"
+                      size="large"
+                      startIcon={<Casino />}
+                      fullWidth
+                      sx={{ ...orangeButtonSx, py: 1.8, fontSize: '1rem' }}
+                    >
+                      Generate Encrypted Wallet
+                    </Button>
+
+                    <Button
+                      onClick={() => {
+                        setShowImport(true);
+                        setPinError('');
+                        clearError();
+                      }}
+                      variant="outlined"
+                      size="large"
+                      startIcon={<KeyIcon />}
+                      fullWidth
+                      sx={{ ...softButtonSx, py: 1.8, fontSize: '1rem' }}
+                    >
+                      Restore / Import Wallet
+                    </Button>
+                  </Box>
+                </motion.div>
+              ) : (
+                <motion.div
+                  key="import"
+                  initial={{ opacity: 0, x: 20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: -20 }}
+                >
+                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
+                    <ToggleButtonGroup
+                      value={importMethod}
+                      exclusive
+                      onChange={(_, v) => {
+                        if (v) {
+                          setImportMethod(v);
+                          setPinError('');
+                          clearError();
+                        }
+                      }}
+                      fullWidth
+                      sx={{
+                        mb: 1,
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(3, 1fr)',
+                        gap: 1,
+                        '& .MuiToggleButton-root': {
+                          py: 1,
+                          fontSize: '0.8rem',
+                          borderRadius: '10px !important',
+                          border: '1px solid rgba(143, 169, 255, 0.16)',
+                          color: '#8D9EC9',
+                          textTransform: 'none',
+                          fontWeight: 600,
+                          '&.Mui-selected': {
+                            background: 'linear-gradient(135deg, #8FA9FF 0%, #6E8DF3 100%)',
+                            color: '#fff',
+                            borderColor: 'transparent',
+                          },
+                        },
+                      }}
+                    >
+                      <ToggleButton value="mnemonic">Mnemonic Seed</ToggleButton>
+                      <ToggleButton value="privateKey">Private Key</ToggleButton>
+                      <ToggleButton value="shamir">Shamir Backup</ToggleButton>
+                    </ToggleButtonGroup>
+
+                    {importMethod === 'mnemonic' && (
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <TextField
+                          value={input}
+                          onChange={(e) => setInput(e.target.value)}
+                          placeholder="Enter 12 or 24 word BIP-39 mnemonic seed phrase..."
+                          fullWidth
+                          variant="outlined"
+                          multiline
+                          rows={3}
+                          autoComplete="off"
+                          inputProps={{ autoComplete: 'off', 'data-lpignore': 'true' }}
+                          sx={{
+                            '& .MuiOutlinedInput-root': { borderRadius: '16px', background: 'rgba(8, 17, 41, 0.55)' },
+                            '& .MuiInputBase-input': { color: '#fff' },
+                          }}
+                        />
+
+                        <FormControlLabel
+                          control={
+                            <Checkbox
+                              checked={useCustomPath}
+                              onChange={(e) => setUseCustomPath(e.target.checked)}
+                              sx={{ color: '#8D9EC9' }}
+                            />
+                          }
+                          label={<Typography variant="body2" sx={{ color: '#8D9EC9' }}>Use Custom Derivation Path</Typography>}
+                        />
+                        {useCustomPath && (
+                          <TextField
+                            label="BIP-32/44 Derivation Path"
+                            value={customPath}
+                            onChange={(e) => setCustomPath(e.target.value)}
+                            fullWidth
+                            size="small"
+                            placeholder="m/44'/60'/0'/0/0"
+                            sx={{
+                              '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                              '& .MuiInputBase-input': { color: '#fff' },
+                              '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                            }}
+                          />
+                        )}
+                      </Box>
+                    )}
+
+                    {importMethod === 'privateKey' && (
                       <TextField
-                        type={importMethod === 'mnemonic' ? 'text' : showPrivateKey ? 'text' : 'password'}
+                        type={showPrivateKey ? 'text' : 'password'}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
-                        placeholder={importMethod === 'mnemonic' ? 'Enter your 12/24 word seed phrase' : 'Enter your private key'}
+                        placeholder="Enter hex private key (e.g. 0x...)"
                         fullWidth
                         variant="outlined"
-                        multiline={importMethod === 'mnemonic'}
-                        rows={3}
+                        autoComplete="off"
+                        inputProps={{ autoComplete: 'off', 'data-lpignore': 'true' }}
                         InputProps={{
-                          endAdornment: importMethod === 'privateKey' && (
+                          endAdornment: (
                             <InputAdornment position="end">
-                              <IconButton onClick={() => setShowPrivateKey(!showPrivateKey)} edge="end" sx={{ color: '#8B949E' }}>
+                              <IconButton onClick={() => setShowPrivateKey(!showPrivateKey)} sx={{ color: '#8D9EC9' }}>
                                 {showPrivateKey ? <VisibilityOff /> : <Visibility />}
                               </IconButton>
                             </InputAdornment>
                           ),
                         }}
                         sx={{
-                          '& .MuiOutlinedInput-root': {
-                            borderRadius: '16px',
-                            background: 'rgba(13, 17, 23, 0.6)',
-                            '& fieldset': { borderColor: 'rgba(48, 54, 61, 0.5)' },
-                            '&:hover fieldset': { borderColor: '#8B5CF6' },
-                            '&.Mui-focused fieldset': { borderColor: '#8B5CF6', borderWidth: 2 },
-                          },
-                          '& .MuiInputBase-input': { color: '#fff', py: 2, '&::placeholder': { color: '#6E7681' } },
+                          '& .MuiOutlinedInput-root': { borderRadius: '16px', background: 'rgba(8, 17, 41, 0.55)' },
+                          '& .MuiInputBase-input': { color: '#fff' },
                         }}
                       />
+                    )}
 
-                      {error && (
-                        <Alert severity="error" icon={<Warning />} sx={{ borderRadius: '12px', background: 'rgba(248,81,73,0.1)', border: '1px solid rgba(248,81,73,0.3)', color: '#F85149' }}>
-                        {error}
-                      </Alert>
-                      )}
-
-                      <Box sx={{ display: 'flex', gap: 2 }}>
-                        <Button onClick={() => setShowImport(false)} variant="outlined" fullWidth sx={{ py: 2, borderRadius: '16px', borderColor: 'rgba(139,148,158,0.3)', color: '#C9D1D9', fontWeight: 600, textTransform: 'none', '&:hover': { borderColor: '#8B949E' } }}>
-                          Back
+                    {importMethod === 'shamir' && (
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <Alert
+                          severity="info"
+                          sx={{
+                            borderRadius: '10px',
+                            background: 'rgba(255, 198, 92, 0.05)',
+                            color: '#FFC65C',
+                            border: '1px solid rgba(255, 198, 92, 0.1)',
+                          }}
+                        >
+                          Enter any 2 recovery shares to reconstruct your master seed phrase.
+                        </Alert>
+                        <TextField
+                          label="Recovery Share A (Hex)"
+                          value={sssShare1}
+                          onChange={(e) => setSssShare1(e.target.value)}
+                          fullWidth
+                          size="small"
+                          sx={{
+                            '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                            '& .MuiInputBase-input': { color: '#fff' },
+                            '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                          }}
+                        />
+                        <TextField
+                          label="Recovery Share B (Hex)"
+                          value={sssShare2}
+                          onChange={(e) => setSssShare2(e.target.value)}
+                          fullWidth
+                          size="small"
+                          sx={{
+                            '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                            '& .MuiInputBase-input': { color: '#fff' },
+                            '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                          }}
+                        />
+                        <Button
+                          onClick={handleShamirReconstruct}
+                          disabled={!sssShare1 || !sssShare2}
+                          variant="outlined"
+                          sx={{ borderRadius: '12px', color: '#fff', borderColor: 'rgba(143, 169, 255, 0.19)' }}
+                        >
+                          Reconstruct Mnemonic
                         </Button>
-                        <Button onClick={handleImport} disabled={!input || isLoading} variant="contained" fullWidth sx={{ py: 2, borderRadius: '16px', background: 'linear-gradient(135deg, #6366F1, #8B5CF6)', fontWeight: 600, textTransform: 'none', '&.Mui-disabled': { background: 'rgba(48,54,61,0.5)', color: '#6E7681' } }}>
-                          {isLoading ? 'Importing...' : 'Import Wallet'}
-                        </Button>
+                        {reconstructedSeed && (
+                          <Box
+                            sx={{
+                              background: 'rgba(91, 224, 160, 0.05)',
+                              border: '1px solid rgba(91, 224, 160, 0.15)',
+                              borderRadius: '12px',
+                              p: 1.5,
+                            }}
+                          >
+                            <Typography variant="caption" sx={{ color: '#5BE0A0', fontWeight: 'bold', display: 'block' }}>
+                              Reconstructed Seed Phrase
+                            </Typography>
+                            <Typography sx={{ color: '#fff', fontSize: '0.85rem', fontFamily: 'monospace' }}>
+                              {reconstructedSeed}
+                            </Typography>
+                          </Box>
+                        )}
                       </Box>
-                    </Box>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </Card>
-          </motion.div>
+                    )}
 
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.4 }}>
-            <Box sx={{ mt: 4, textAlign: 'center' }}>
-              <Typography variant="body2" sx={{ color: '#6E7681' }}>
-                By continuing, you agree to our Terms of Service and Privacy Policy
-              </Typography>
-              <Typography variant="body2" sx={{ color: '#6E7681', mt: 1 }}>
-                Supported: {Object.values(CHAINS).map(c => c.symbol).join(' • ')}
-              </Typography>
-            </Box>
-          </motion.div>
+                    {displayError && (
+                      <Alert severity="error" sx={{ borderRadius: '12px' }}>
+                        {displayError}
+                      </Alert>
+                    )}
+
+                    <Box sx={{ display: 'flex', gap: 2 }}>
+                      <Button
+                        onClick={() => {
+                          setShowImport(false);
+                          setPinError('');
+                          clearError();
+                        }}
+                        variant="outlined"
+                        fullWidth
+                        sx={{ ...softButtonSx, py: 1.8 }}
+                      >
+                        Back
+                      </Button>
+                      <Button
+                        onClick={() => void handleImport()}
+                        disabled={
+                          isLoading ||
+                          (importMethod === 'mnemonic' && !input.trim()) ||
+                          (importMethod === 'privateKey' && !input.trim()) ||
+                          (importMethod === 'shamir' && !reconstructedSeed)
+                        }
+                        variant="contained"
+                        fullWidth
+                        sx={{ ...orangeButtonSx, py: 1.8 }}
+                      >
+                        {isLoading ? 'Importing...' : hasPinConfigured ? 'Restore Assets' : 'Continue & Set PIN'}
+                      </Button>
+                    </Box>
+                  </Box>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </Card>
         </motion.div>
       </Container>
 
-      <Dialog open={showSeedPhrase} maxWidth="sm" fullWidth PaperProps={{ sx: { background: 'rgba(22,27,34,0.95)', borderRadius: '24px' } }}>
-        <DialogTitle sx={{ color: '#fff', textAlign: 'center', fontSize: '1.5rem' }}>⚠️ Important - Save Your Seed Phrase</DialogTitle>
+      {/* Seed phrase backup & word-check verification */}
+      <Dialog
+        open={showSeedPhrase}
+        maxWidth="sm"
+        fullWidth
+        PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
+      >
+        <DialogTitle sx={{ color: '#fff', textAlign: 'center', fontSize: '1.4rem', fontWeight: 700 }}>
+          Cryptographic Seed Backup
+        </DialogTitle>
         <DialogContent>
-          <Alert severity="warning" icon={<Warning />} sx={{ borderRadius: '12px', mb: 3, background: 'rgba(234,179,8,0.1)', border: '1px solid rgba(234,179,8,0.3)' }}>
-            Write down these 12 words in order and store them safely. Anyone with this phrase can access your funds.
+          <Alert
+            severity="warning"
+            sx={{
+              borderRadius: '12px',
+              mb: 2.5,
+              background: 'rgba(255, 198, 92, 0.1)',
+              border: '1px solid rgba(255, 198, 92, 0.2)',
+              color: '#FFC65C',
+            }}
+          >
+            Write down these words in exact order. Anyone with this phrase controls your funds.
           </Alert>
-          <Box sx={{ background: 'rgba(13,17,23,0.8)', borderRadius: '16px', p: 3, mb: 3, border: '1px solid rgba(48,54,61,0.5)' }}>
-            <Typography sx={{ color: '#fff', fontFamily: 'monospace', fontSize: '1.2rem', wordBreak: 'break-word', lineHeight: 2.5, textAlign: 'center' }}>
-              {newWalletData?.mnemonic}
-            </Typography>
+
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, 1fr)',
+              gap: 1,
+              background: 'rgba(13,17,23,0.85)',
+              borderRadius: '16px',
+              p: 2,
+              mb: 2,
+              border: '1px solid rgba(143, 169, 255, 0.16)',
+            }}
+          >
+            {seedWordsList.map((word, index) => (
+              <Box
+                key={`${index}-${word}`}
+                sx={{
+                  px: 1.2,
+                  py: 0.8,
+                  borderRadius: '10px',
+                  background: 'rgba(143, 169, 255, 0.09)',
+                  border: '1px solid rgba(143, 169, 255, 0.11)',
+                  display: 'flex',
+                  gap: 1,
+                }}
+              >
+                <Typography variant="caption" sx={{ color: '#8D9EC9', minWidth: 18 }}>
+                  {index + 1}.
+                </Typography>
+                <Typography variant="body2" sx={{ color: '#fff', fontFamily: 'monospace', fontWeight: 600 }}>
+                  {word}
+                </Typography>
+              </Box>
+            ))}
           </Box>
-          <FormControlLabel control={<Checkbox checked={seedPhraseConfirmed} onChange={(e) => setSeedPhraseConfirmed(e.target.checked)} sx={{ color: '#8B949E' }} />} label={<Typography sx={{ color: '#8B949E' }}>I have securely saved my seed phrase</Typography>} />
+
+          <Button
+            size="small"
+            startIcon={seedCopied ? <Check /> : <ContentCopy />}
+            onClick={() => {
+              if (!newWalletData?.mnemonic) return;
+              void navigator.clipboard.writeText(newWalletData.mnemonic);
+              setSeedCopied(true);
+              setTimeout(() => {
+                void navigator.clipboard.writeText('');
+                setSeedCopied(false);
+              }, 30000);
+            }}
+            sx={{ color: '#B9CBFF', textTransform: 'none', mb: 2 }}
+          >
+            {seedCopied ? 'Copied (auto-clears in 30s)' : 'Copy Seed Phrase Temporarily'}
+          </Button>
+
+          <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block', mb: 1 }}>
+            Verify backup: confirm Word #{verifyIndices[0] + 1} and Word #{verifyIndices[1] + 1}
+          </Typography>
+          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, mb: 2 }}>
+            <TextField
+              size="small"
+              label={`Word #${verifyIndices[0] + 1}`}
+              value={verifyWords[0]}
+              onChange={(e) => setVerifyWords([e.target.value, verifyWords[1]])}
+              autoComplete="off"
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+            <TextField
+              size="small"
+              label={`Word #${verifyIndices[1] + 1}`}
+              value={verifyWords[1]}
+              onChange={(e) => setVerifyWords([verifyWords[0], e.target.value])}
+              autoComplete="off"
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '10px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+          </Box>
+
+          <FormControlLabel
+            control={
+              <Checkbox
+                checked={seedPhraseConfirmed}
+                onChange={(e) => setSeedPhraseConfirmed(e.target.checked)}
+                sx={{ color: '#8D9EC9' }}
+              />
+            }
+            label={
+              <Typography sx={{ color: '#8D9EC9', fontSize: '0.9rem' }}>
+                I have stored my recovery phrase safely offline
+              </Typography>
+            }
+          />
+
+          {pinError && (
+            <Alert severity="error" sx={{ mt: 1.5, borderRadius: '12px' }}>
+              {pinError}
+            </Alert>
+          )}
         </DialogContent>
-        <DialogActions sx={{ p: 2, flexDirection: 'column', gap: 1 }}>
-          <Button onClick={handleConfirmSeedPhrase} disabled={!seedPhraseConfirmed} variant="contained" fullWidth sx={{ py: 2, borderRadius: '16px', background: 'linear-gradient(135deg, #6366F1, #8B5CF6)', fontWeight: 600 }}>I've Saved My Phrase - Continue</Button>
+        <DialogActions sx={{ p: 3, gap: 1.5 }}>
+          <Button
+            onClick={() => {
+              setShowSeedPhrase(false);
+              setNewWalletData(null);
+              setPinError('');
+            }}
+            sx={{ color: '#8D9EC9', borderRadius: '12px' }}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={() => void handleConfirmSeedPhrase()}
+            disabled={!seedPhraseConfirmed || !verifyWords[0].trim() || !verifyWords[1].trim()}
+            variant="contained"
+            fullWidth
+            sx={{ ...orangeButtonSx, py: 1.8 }}
+          >
+            Activate Wallet
+          </Button>
         </DialogActions>
       </Dialog>
 
-      <Dialog open={showPinSetup} maxWidth="sm" fullWidth PaperProps={{ sx: { background: 'rgba(22,27,34,0.95)', borderRadius: '24px' } }}>
+      {/* PIN, Duress PIN & Anti-Phishing Setup */}
+      <Dialog
+        open={showPinSetup}
+        onClose={() => {
+          setShowPinSetup(false);
+          setPendingImport(null);
+          setPin('');
+          setConfirmPin('');
+          setDuressPin('');
+          setPinError('');
+        }}
+        maxWidth="sm"
+        fullWidth
+        PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
+      >
         <DialogTitle sx={{ color: '#fff', textAlign: 'center' }}>
-          <Pin sx={{ fontSize: 48, color: '#8B5CF6', mb: 1 }} />
-          <Typography variant="h5" sx={{ fontWeight: 600 }}>Set Up PIN Lock</Typography>
+          <Pin sx={{ fontSize: 38, color: '#6E8DF3', mb: 1 }} />
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Security Configuration
+          </Typography>
         </DialogTitle>
         <DialogContent>
-          <Typography variant="body2" sx={{ color: '#8B949E', mb: 3, textAlign: 'center' }}>Create a PIN to secure your wallet. You'll need it to unlock.</Typography>
-          <TextField type="password" label="Enter PIN (4-6 digits)" value={pin} onChange={(e) => setPin(e.target.value)} fullWidth inputProps={{ maxLength: 6 }} sx={{ mb: 2, '& .MuiOutlinedInput-root': { borderRadius: '12px' }, '& .MuiInputBase-input': { color: '#fff' }, '& .MuiInputLabel-root': { color: '#8B949E' } }} />
-          <TextField type="password" label="Confirm PIN" value={confirmPin} onChange={(e) => setConfirmPin(e.target.value)} fullWidth inputProps={{ maxLength: 6 }} sx={{ mb: 2, '& .MuiOutlinedInput-root': { borderRadius: '12px' }, '& .MuiInputBase-input': { color: '#fff' }, '& .MuiInputLabel-root': { color: '#8B949E' } }} />
-          {pinError && <Alert severity="error" sx={{ borderRadius: '12px' }}>{pinError}</Alert>}
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+            <Typography variant="caption" sx={{ color: '#8D9EC9' }}>
+              1. Master Unlock PIN (encrypts your local AES-256-GCM vault)
+            </Typography>
+            <TextField
+              type="password"
+              label="Master PIN (4-6 digits)"
+              value={pin}
+              onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
+              fullWidth
+              autoComplete="off"
+              inputProps={{ maxLength: 6, autoComplete: 'off', 'data-lpignore': 'true' }}
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+            <TextField
+              type="password"
+              label="Confirm Master PIN"
+              value={confirmPin}
+              onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
+              fullWidth
+              autoComplete="off"
+              inputProps={{ maxLength: 6, autoComplete: 'off', 'data-lpignore': 'true' }}
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+
+            <Typography variant="caption" sx={{ color: '#8D9EC9', mt: 1 }}>
+              2. Duress / Decoy PIN (Optional)
+            </Typography>
+            <TextField
+              type="password"
+              label="Decoy Unlock PIN (4-6 digits)"
+              value={duressPin}
+              onChange={(e) => setDuressPin(e.target.value.replace(/\D/g, ''))}
+              fullWidth
+              autoComplete="off"
+              inputProps={{ maxLength: 6, autoComplete: 'off', 'data-lpignore': 'true' }}
+              helperText="Entering this PIN unlocks a separate decoy vault."
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                '& .MuiFormHelperText-root': { color: '#8D9EC9' },
+              }}
+            />
+
+            <Typography variant="caption" sx={{ color: '#8D9EC9', mt: 1 }}>
+              3. Anti-Phishing Visual Verification
+            </Typography>
+            <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+              {EMOJIS.map((emoji) => (
+                <IconButton
+                  key={emoji}
+                  onClick={() => setPhishEmoji(emoji)}
+                  sx={{
+                    fontSize: '1.4rem',
+                    background: phishEmoji === emoji ? 'rgba(143, 169, 255, 0.30)' : 'transparent',
+                    border: phishEmoji === emoji ? '1px solid #8FA9FF' : '1px solid rgba(143, 169, 255, 0.12)',
+                    borderRadius: '12px',
+                    p: 1,
+                  }}
+                >
+                  {emoji}
+                </IconButton>
+              ))}
+            </Box>
+
+            <TextField
+              label="Secret Anti-Phishing Greeting Phrase"
+              placeholder="e.g. Wali's Sanctuary"
+              value={phishPhrase}
+              onChange={(e) => setPhishPhrase(e.target.value)}
+              fullWidth
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+          </Box>
+          {pinError && (
+            <Alert severity="error" sx={{ mt: 2, borderRadius: '12px' }}>
+              {pinError}
+            </Alert>
+          )}
         </DialogContent>
-        <DialogActions sx={{ p: 2 }}>
-          <Button onClick={handleSetupPin} variant="contained" fullWidth sx={{ py: 2, borderRadius: '16px', background: 'linear-gradient(135deg, #6366F1, #8B5CF6)', fontWeight: 600 }}>Set PIN</Button>
+        <DialogActions sx={{ p: 3, gap: 1.5 }}>
+          <Button
+            onClick={() => {
+              setShowPinSetup(false);
+              setPendingImport(null);
+              setPinError('');
+            }}
+            sx={{ color: '#8D9EC9', borderRadius: '12px' }}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={() => void handleSetupPinAndContinue()}
+            variant="contained"
+            fullWidth
+            sx={{ ...orangeButtonSx, py: 1.8 }}
+          >
+            Save Security Credentials
+          </Button>
         </DialogActions>
       </Dialog>
     </Box>

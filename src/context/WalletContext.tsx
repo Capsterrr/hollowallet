@@ -1,31 +1,33 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
-import type { WalletData } from '../utils/crypto';
-import { walletFromMnemonic, walletFromPrivateKey, generateMnemonic, getBalance, CHAINS, getTokenPrices, getGasPrice, type GasPrice } from '../utils/crypto';
+import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
+import { WalletContext } from './useWallet';
+import type { WalletData, ChainConfig, Token, GasPrice } from '../utils/crypto';
+import {
+  walletFromMnemonic,
+  walletFromPrivateKey,
+  generateMnemonic,
+  getBalance,
+  getTokenPrices,
+  getGasPrice,
+  encryptWallet,
+  decryptWallet,
+  hashPin,
+  verifyPin,
+  getSessionPin,
+  setSessionPin,
+  clearSessionPin,
+  getCustomChains,
+  addCustomChain,
+  removeCustomChain,
+  getAllChains,
+  getAllTokens,
+  getTokenBalance,
+  addCustomToken,
+  removeCustomToken,
+  getTorStatus,
+  isNativeTokenAddress,
+} from '../utils/crypto';
 
-interface WalletContextType {
-  wallets: WalletData[];
-  activeWallet: WalletData | null;
-  balances: Record<string, string>;
-  tokenBalances: Record<string, Record<string, string>>;
-  prices: Record<string, { usd: number; change24h: number }>;
-  gasPrices: Record<string, GasPrice>;
-  selectedChain: string;
-  selectedVpn: string;
-  isLoading: boolean;
-  error: string | null;
-  createWallet: (name?: string) => void;
-  importWallet: (mnemonic: string, name?: string) => void;
-  importFromPrivateKey: (privateKey: string, name?: string) => void;
-  setActiveWallet: (wallet: WalletData) => void;
-  removeWallet: (walletId: string) => void;
-  renameWallet: (walletId: string, name: string) => void;
-  setSelectedChain: (chain: string) => void;
-  setSelectedVpn: (vpn: string) => void;
-  refreshBalances: () => Promise<void>;
-  disconnect: () => void;
-}
-
-const WalletContext = createContext<WalletContextType | undefined>(undefined);
+const AUTO_LOCK_STORAGE_KEY = 'wallet_auto_lock_minutes';
 
 export function WalletProvider({ children }: { children: ReactNode }) {
   const [wallets, setWallets] = useState<WalletData[]>([]);
@@ -38,159 +40,532 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const [selectedVpn, setSelectedVpn] = useState<string>('none');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  const setActiveWallet = (wallet: WalletData) => {
+  const [sessionPin, setSessionPinState] = useState<string | null>(() => getSessionPin());
+  const [isDecoy, setIsDecoy] = useState(false);
+  const [incognitoMode, setIncognitoMode] = useState(false);
+  const [customChains, setCustomChains] = useState<ChainConfig[]>(() => Object.values(getCustomChains()));
+  const [customTokens, setCustomTokens] = useState<Token[]>(() => getAllTokens('ethereum'));
+  const [torBackendActive, setTorBackendActive] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [autoLockMinutes, setAutoLockMinutesState] = useState<number>(() => {
+    const saved = localStorage.getItem(AUTO_LOCK_STORAGE_KEY);
+    const parsed = saved ? parseInt(saved, 10) : 15;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 15;
+  });
+
+  const hasPinConfigured = Boolean(localStorage.getItem('walletPinHash'));
+  const isLocked = !sessionPin && hasPinConfigured;
+
+  const lastActivityRef = useRef<number>(Date.now());
+  const isDecoyRef = useRef<boolean>(isDecoy);
+  isDecoyRef.current = isDecoy;
+
+  const clearError = useCallback(() => setError(null), []);
+
+  const setAutoLockMinutes = useCallback((minutes: number) => {
+    const safeMinutes = Math.max(0, Math.min(240, minutes));
+    setAutoLockMinutesState(safeMinutes);
+    localStorage.setItem(AUTO_LOCK_STORAGE_KEY, String(safeMinutes));
+  }, []);
+
+  const setActiveWallet = useCallback((wallet: WalletData) => {
     setActiveWalletState(wallet);
-    localStorage.setItem('activeWalletId', wallet.id);
-  };
+    const activeKey = isDecoyRef.current ? 'decoyActiveWalletId' : 'activeWalletId';
+    localStorage.setItem(activeKey, wallet.id);
+  }, []);
 
-  const createWallet = (name?: string) => {
+  const persistWallets = useCallback(
+    async (walletsToSave: WalletData[], pinOverride?: string, decoyOverride?: boolean) => {
+      const activePin = pinOverride || sessionPin || getSessionPin();
+      if (!activePin || incognitoMode) return;
+
+      const dbKey = (decoyOverride ?? isDecoyRef.current) ? 'decoy_wallets' : 'wallets';
+      const encrypted = await encryptWallet(JSON.stringify(walletsToSave), activePin);
+      localStorage.setItem(dbKey, encrypted);
+    },
+    [sessionPin, incognitoMode]
+  );
+
+  const unlockWallet = useCallback(async (pin: string): Promise<boolean> => {
     try {
       setIsLoading(true);
       setError(null);
-      const mnemonic = generateMnemonic();
-      const walletData = walletFromMnemonic(mnemonic, name || `Wallet ${wallets.length + 1}`);
-      if (name) walletData.name = name;
-      
-      const newWallets = [...wallets, walletData];
-      setWallets(newWallets);
-      setActiveWallet(walletData);
-      saveWallets(newWallets);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to create wallet');
-    } finally {
-      setIsLoading(false);
-    }
-  };
 
-  const importWallet = (mnemonic: string, name?: string) => {
-    try {
-      setIsLoading(true);
-      setError(null);
-      const walletData = walletFromMnemonic(mnemonic, name || `Wallet ${wallets.length + 1}`);
-      if (name) walletData.name = name;
-      
-      const newWallets = [...wallets, walletData];
-      setWallets(newWallets);
-      setActiveWallet(walletData);
-      saveWallets(newWallets);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to import wallet');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+      const savedMasterHash = localStorage.getItem('walletPinHash');
+      const savedDecoyHash = localStorage.getItem('decoyPinHash');
 
-  const importFromPrivateKey = (privateKey: string, name?: string) => {
-    try {
-      setIsLoading(true);
-      setError(null);
-      const walletData = walletFromPrivateKey(privateKey, name || `Wallet ${wallets.length + 1}`);
-      if (name) walletData.name = name;
-      
-      const newWallets = [...wallets, walletData];
-      setWallets(newWallets);
-      setActiveWallet(walletData);
-      saveWallets(newWallets);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to import wallet');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+      if (savedMasterHash && (await verifyPin(pin, savedMasterHash))) {
+        setIsDecoy(false);
+        isDecoyRef.current = false;
+        setSessionPin(pin);
+        setSessionPinState(pin);
 
-  const removeWallet = (walletId: string) => {
-    const newWallets = wallets.filter(w => w.id !== walletId);
-    setWallets(newWallets);
-    saveWallets(newWallets);
-    
-    if (activeWallet?.id === walletId) {
-      if (newWallets.length > 0) {
-        setActiveWallet(newWallets[0]);
-      } else {
-        setActiveWalletState(null);
-        localStorage.removeItem('activeWalletId');
-      }
-    }
-  };
-
-  const renameWallet = (walletId: string, name: string) => {
-    const newWallets = wallets.map(w => w.id === walletId ? { ...w, name } : w);
-    setWallets(newWallets);
-    saveWallets(newWallets);
-    
-    if (activeWallet?.id === walletId) {
-      setActiveWalletState({ ...activeWallet, name });
-    }
-  };
-
-  const saveWallets = (walletsToSave: WalletData[]) => {
-    const walletsToStore = walletsToSave.map(w => {
-      const { ...rest } = w;
-      return rest;
-    });
-    localStorage.setItem('wallets', JSON.stringify(walletsToStore));
-  };
-
-  const refreshBalances = async () => {
-    if (!activeWallet) return;
-    
-    const useTor = selectedVpn === 'tor';
-    const newBalances: Record<string, string> = {};
-    const newGasPrices: Record<string, GasPrice> = {};
-
-    for (const chainKey of Object.keys(CHAINS)) {
-      newBalances[chainKey] = await getBalance(activeWallet.address, chainKey, useTor);
-      newGasPrices[chainKey] = await getGasPrice(chainKey);
-    }
-
-    setBalances(newBalances);
-    setGasPrices(newGasPrices);
-
-    const tokenPrices = await getTokenPrices();
-    setPrices(tokenPrices);
-  };
-
-  const disconnect = () => {
-    setActiveWalletState(null);
-    setBalances({});
-    setTokenBalances({});
-    localStorage.removeItem('activeWalletId');
-  };
-
-  useEffect(() => {
-    const savedWallets = localStorage.getItem('wallets');
-    const activeWalletId = localStorage.getItem('activeWalletId');
-    
-    if (savedWallets) {
-      try {
-        const parsed = JSON.parse(savedWallets);
-        setWallets(parsed);
-        
-        if (activeWalletId) {
-          const wallet = parsed.find((w: WalletData) => w.id === activeWalletId);
-          if (wallet) {
-            setActiveWalletState(wallet);
-          } else if (parsed.length > 0) {
-            setActiveWalletState(parsed[0]);
+        const saved = localStorage.getItem('wallets');
+        if (saved) {
+          const decrypted = await decryptWallet(saved, pin);
+          const loaded = JSON.parse(decrypted) as WalletData[];
+          setWallets(loaded);
+          if (loaded.length > 0) {
+            const activeId = localStorage.getItem('activeWalletId');
+            const active = loaded.find((w) => w.id === activeId);
+            setActiveWalletState(active || loaded[0]);
+          } else {
+            setActiveWalletState(null);
           }
-        } else if (parsed.length > 0) {
-          setActiveWalletState(parsed[0]);
         }
-      } catch {
-        localStorage.removeItem('wallets');
-        localStorage.removeItem('activeWalletId');
+        lastActivityRef.current = Date.now();
+        setIsLoading(false);
+        return true;
       }
+
+      if (savedDecoyHash && (await verifyPin(pin, savedDecoyHash))) {
+        setIsDecoy(true);
+        isDecoyRef.current = true;
+        setSessionPin(pin);
+        setSessionPinState(pin);
+
+        const savedDecoy = localStorage.getItem('decoy_wallets');
+        if (savedDecoy) {
+          const decrypted = await decryptWallet(savedDecoy, pin);
+          const loaded = JSON.parse(decrypted) as WalletData[];
+          setWallets(loaded);
+          if (loaded.length > 0) {
+            const activeId = localStorage.getItem('decoyActiveWalletId');
+            const active = loaded.find((w) => w.id === activeId);
+            setActiveWalletState(active || loaded[0]);
+          } else {
+            setActiveWalletState(null);
+          }
+        } else {
+          const mnemonic = generateMnemonic(12);
+          const walletData = walletFromMnemonic(mnemonic, 'Decoy Wallet 1');
+          const newWallets = [walletData];
+          setWallets(newWallets);
+          setActiveWalletState(walletData);
+          const encrypted = await encryptWallet(JSON.stringify(newWallets), pin);
+          localStorage.setItem('decoy_wallets', encrypted);
+          localStorage.setItem('decoyActiveWalletId', walletData.id);
+        }
+        lastActivityRef.current = Date.now();
+        setIsLoading(false);
+        return true;
+      }
+
+      setError('Incorrect PIN');
+      setIsLoading(false);
+      return false;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Unlock failed');
+      setIsLoading(false);
+      return false;
     }
   }, []);
 
-  useEffect(() => {
-    if (activeWallet) {
-      refreshBalances();
-      const interval = setInterval(refreshBalances, 30000);
-      return () => clearInterval(interval);
+  const setupPin = useCallback(
+    async (pin: string, duressPin?: string) => {
+      const hash = await hashPin(pin);
+      localStorage.setItem('walletPinHash', hash);
+      if (duressPin) {
+        const decoyHash = await hashPin(duressPin);
+        localStorage.setItem('decoyPinHash', decoyHash);
+      } else {
+        localStorage.removeItem('decoyPinHash');
+      }
+      setSessionPin(pin);
+      setSessionPinState(pin);
+      lastActivityRef.current = Date.now();
+
+      if (wallets.length > 0 && !incognitoMode) {
+        await persistWallets(wallets, pin, false);
+      }
+    },
+    [wallets, incognitoMode, persistWallets]
+  );
+
+  const changePin = useCallback(
+    async (currentPin: string, newPin: string): Promise<boolean> => {
+      const savedMasterHash = localStorage.getItem('walletPinHash');
+      if (!savedMasterHash) return false;
+      const valid = await verifyPin(currentPin, savedMasterHash);
+      if (!valid) {
+        setError('Current PIN is incorrect');
+        return false;
+      }
+      const newHash = await hashPin(newPin);
+      localStorage.setItem('walletPinHash', newHash);
+      setSessionPin(newPin);
+      setSessionPinState(newPin);
+      if (!isDecoyRef.current && wallets.length > 0 && !incognitoMode) {
+        await persistWallets(wallets, newPin, false);
+      }
+      return true;
+    },
+    [wallets, incognitoMode, persistWallets]
+  );
+
+  const createWallet = useCallback(
+    async (name?: string, wordCount: 12 | 24 = 12): Promise<WalletData | null> => {
+      try {
+        setIsLoading(true);
+        setError(null);
+        const mnemonic = generateMnemonic(wordCount);
+        const walletData = walletFromMnemonic(mnemonic, name || `Wallet ${wallets.length + 1}`);
+        const newWallets = [...wallets, walletData];
+        setWallets(newWallets);
+        setActiveWallet(walletData);
+        await persistWallets(newWallets);
+        return walletData;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Failed to create wallet');
+        return null;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [wallets, setActiveWallet, persistWallets]
+  );
+
+  const importWallet = useCallback(
+    async (mnemonic: string, name?: string, derivationPath?: string): Promise<WalletData | null> => {
+      try {
+        setIsLoading(true);
+        setError(null);
+        const walletData = walletFromMnemonic(mnemonic, name || `Wallet ${wallets.length + 1}`, derivationPath);
+        const newWallets = [...wallets, walletData];
+        setWallets(newWallets);
+        setActiveWallet(walletData);
+        await persistWallets(newWallets);
+        return walletData;
+      } catch (e) {
+        const message = e instanceof Error ? e.message : 'Failed to import mnemonic';
+        setError(message);
+        throw new Error(message);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [wallets, setActiveWallet, persistWallets]
+  );
+
+  const importFromPrivateKey = useCallback(
+    async (privateKey: string, name?: string): Promise<WalletData | null> => {
+      try {
+        setIsLoading(true);
+        setError(null);
+        const walletData = walletFromPrivateKey(privateKey, name || `Wallet ${wallets.length + 1}`);
+        const newWallets = [...wallets, walletData];
+        setWallets(newWallets);
+        setActiveWallet(walletData);
+        await persistWallets(newWallets);
+        return walletData;
+      } catch (e) {
+        const message = e instanceof Error ? e.message : 'Invalid private key';
+        setError(message);
+        throw new Error(message);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [wallets, setActiveWallet, persistWallets]
+  );
+
+  const removeWallet = useCallback(
+    async (walletId: string) => {
+      const newWallets = wallets.filter((w) => w.id !== walletId);
+      setWallets(newWallets);
+      await persistWallets(newWallets);
+
+      if (activeWallet?.id === walletId) {
+        if (newWallets.length > 0) {
+          setActiveWallet(newWallets[0]);
+        } else {
+          setActiveWalletState(null);
+          localStorage.removeItem(isDecoyRef.current ? 'decoyActiveWalletId' : 'activeWalletId');
+        }
+      }
+    },
+    [wallets, activeWallet, setActiveWallet, persistWallets]
+  );
+
+  const renameWallet = useCallback(
+    async (walletId: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const newWallets = wallets.map((w) => (w.id === walletId ? { ...w, name: trimmed } : w));
+      setWallets(newWallets);
+      await persistWallets(newWallets);
+
+      if (activeWallet?.id === walletId) {
+        setActiveWalletState({ ...activeWallet, name: trimmed });
+      }
+    },
+    [wallets, activeWallet, persistWallets]
+  );
+
+  const addChain = useCallback((chain: ChainConfig) => {
+    addCustomChain(chain);
+    setCustomChains(Object.values(getCustomChains()));
+  }, []);
+
+  const removeChain = useCallback(
+    (key: string) => {
+      removeCustomChain(key);
+      setCustomChains(Object.values(getCustomChains()));
+      if (selectedChain === key) {
+        setSelectedChain('ethereum');
+      }
+    },
+    [selectedChain]
+  );
+
+  const importCustomToken = useCallback(
+    async (address: string, symbol: string, decimals: number, name: string) => {
+      const token: Token = { address, symbol, decimals, name };
+      addCustomToken(selectedChain, token);
+      setCustomTokens(getAllTokens(selectedChain));
+    },
+    [selectedChain]
+  );
+
+  const deleteCustomToken = useCallback(
+    (address: string) => {
+      removeCustomToken(selectedChain, address);
+      setCustomTokens(getAllTokens(selectedChain));
+    },
+    [selectedChain]
+  );
+
+  const refreshTorStatus = useCallback(async (): Promise<boolean> => {
+    const info = await getTorStatus();
+    const active = info.status === 'active';
+    setTorBackendActive(active);
+    if (!active && selectedVpn === 'tor') {
+      setSelectedVpn('none');
     }
+    return active;
+  }, [selectedVpn]);
+
+  const refreshBalances = useCallback(async () => {
+    if (!activeWallet) return;
+
+    const useTor = selectedVpn === 'tor';
+    const allChains = getAllChains();
+    const evmChainKeys = Object.keys(allChains).filter((key) => allChains[key].isEvm);
+
+    const chainBalanceResults = await Promise.allSettled(
+      evmChainKeys.map(async (chainKey) => {
+        const bal = await getBalance(activeWallet.address, chainKey, useTor);
+        return [chainKey, bal] as const;
+      })
+    );
+
+    const newBalances: Record<string, string> = {};
+    const failedChainNames: string[] = [];
+    chainBalanceResults.forEach((result, index) => {
+      const chainKey = evmChainKeys[index];
+      if (result.status === 'fulfilled') {
+        newBalances[chainKey] = result.value[1];
+      } else {
+        failedChainNames.push(allChains[chainKey]?.name || chainKey);
+      }
+    });
+
+    const tokens = getAllTokens(selectedChain);
+    const erc20Tokens = tokens.filter((t) => !isNativeTokenAddress(t.address));
+
+    const [selectedGasResult, tokenBalResult, tokenPricesResult] = await Promise.allSettled([
+      allChains[selectedChain]?.isEvm
+        ? getGasPrice(selectedChain, useTor)
+        : Promise.resolve({ slow: '0', standard: '0', fast: '0', isEip1559: false }),
+      allChains[selectedChain]?.isEvm
+        ? Promise.allSettled(
+            erc20Tokens.map(async (token) => {
+              const bal = await getTokenBalance(activeWallet.address, token.address, selectedChain, useTor);
+              return [token.symbol, bal] as const;
+            })
+          )
+        : Promise.resolve([]),
+      getTokenPrices(useTor),
+    ]);
+
+    const newTokenBalances: Record<string, string> = {};
+    let failedTokenCount = 0;
+    if (tokenBalResult.status === 'fulfilled') {
+      for (const entry of tokenBalResult.value) {
+        if (entry.status === 'fulfilled') {
+          newTokenBalances[entry.value[0]] = entry.value[1];
+        } else {
+          failedTokenCount += 1;
+        }
+      }
+    }
+
+    const tokenPriceFailed = tokenPricesResult.status === 'rejected';
+    const tokenPrices = tokenPricesResult.status === 'fulfilled' ? tokenPricesResult.value : {};
+
+    setBalances((prev) => ({ ...prev, ...newBalances }));
+    if (selectedGasResult.status === 'fulfilled') {
+      setGasPrices((prev) => ({ ...prev, [selectedChain]: selectedGasResult.value }));
+    }
+    if (allChains[selectedChain]?.isEvm) {
+      setTokenBalances((prev) => ({
+        ...prev,
+        [selectedChain]: { ...(prev[selectedChain] || {}), ...newTokenBalances },
+      }));
+    }
+    if (Object.keys(tokenPrices).length > 0) {
+      setPrices(tokenPrices);
+    }
+
+    const anyChainSucceeded = chainBalanceResults.some((r) => r.status === 'fulfilled');
+    if (anyChainSucceeded) {
+      setLastSyncedAt(Date.now());
+    }
+
+    let nextSyncError: string | null = null;
+    if (!anyChainSucceeded && evmChainKeys.length > 0) {
+      nextSyncError = 'Unable to reach any RPC endpoint. Check your connection or switch privacy network and retry.';
+    } else if (failedChainNames.length > 0) {
+      nextSyncError = `Could not refresh ${failedChainNames.join(', ')}. Showing last known balance for ${
+        failedChainNames.length > 1 ? 'those networks' : 'that network'
+      }.`;
+    } else if (failedTokenCount > 0 && failedTokenCount === erc20Tokens.length) {
+      nextSyncError = `Token balances for ${allChains[selectedChain]?.name || selectedChain} could not be refreshed.`;
+    } else if (tokenPriceFailed) {
+      nextSyncError = 'Live USD price feed unavailable. Balances are shown without updated fiat values.';
+    }
+    setSyncError(nextSyncError);
   }, [activeWallet, selectedChain, selectedVpn]);
+
+  const disconnect = useCallback(() => {
+    clearSessionPin();
+    setSessionPinState(null);
+    setActiveWalletState(null);
+    setWallets([]);
+    setBalances({});
+    setTokenBalances({});
+    setSyncError(null);
+    setIsDecoy(false);
+    isDecoyRef.current = false;
+  }, []);
+
+  const wipeAllData = useCallback(() => {
+    clearSessionPin();
+    localStorage.removeItem('wallets');
+    localStorage.removeItem('decoy_wallets');
+    localStorage.removeItem('walletPinHash');
+    localStorage.removeItem('decoyPinHash');
+    localStorage.removeItem('activeWalletId');
+    localStorage.removeItem('decoyActiveWalletId');
+    localStorage.removeItem('local_transactions');
+    localStorage.removeItem('custom_chains');
+    localStorage.removeItem('custom_tokens');
+    localStorage.removeItem('antiPhishEmoji');
+    localStorage.removeItem('antiPhishPhrase');
+    setSessionPinState(null);
+    setActiveWalletState(null);
+    setWallets([]);
+    setBalances({});
+    setTokenBalances({});
+    setCustomChains([]);
+    setCustomTokens(getAllTokens('ethereum'));
+    setSyncError(null);
+    setLastSyncedAt(null);
+    setIsDecoy(false);
+    isDecoyRef.current = false;
+  }, []);
+
+  // Restore Session on mount
+  useEffect(() => {
+    const restoreSession = async () => {
+      const pin = getSessionPin();
+      if (!pin) return;
+
+      const savedMasterHash = localStorage.getItem('walletPinHash');
+      const savedDecoyHash = localStorage.getItem('decoyPinHash');
+      let decoy = false;
+
+      if (savedDecoyHash && (await verifyPin(pin, savedDecoyHash))) {
+        decoy = true;
+      } else if (savedMasterHash && !(await verifyPin(pin, savedMasterHash))) {
+        clearSessionPin();
+        setSessionPinState(null);
+        return;
+      }
+
+      setIsDecoy(decoy);
+      isDecoyRef.current = decoy;
+
+      const dbKey = decoy ? 'decoy_wallets' : 'wallets';
+      const saved = localStorage.getItem(dbKey);
+      if (saved) {
+        try {
+          const decrypted = await decryptWallet(saved, pin);
+          const loaded = JSON.parse(decrypted) as WalletData[];
+          setWallets(loaded);
+
+          const activeKey = decoy ? 'decoyActiveWalletId' : 'activeWalletId';
+          const activeWalletId = localStorage.getItem(activeKey);
+          if (activeWalletId && loaded.length > 0) {
+            const wallet = loaded.find((w) => w.id === activeWalletId);
+            setActiveWalletState(wallet || loaded[0]);
+          } else if (loaded.length > 0) {
+            setActiveWalletState(loaded[0]);
+          }
+        } catch {
+          clearSessionPin();
+          setSessionPinState(null);
+        }
+      }
+    };
+    void restoreSession();
+  }, []);
+
+  // Keep custom tokens synced when selected chain changes
+  useEffect(() => {
+    setCustomTokens(getAllTokens(selectedChain));
+  }, [selectedChain]);
+
+  // Poll Tor availability on mount
+  useEffect(() => {
+    void refreshTorStatus();
+  }, [refreshTorStatus]);
+
+  // Sync balances and prices
+  useEffect(() => {
+    if (!activeWallet) return;
+    void refreshBalances();
+    const interval = setInterval(() => {
+      void refreshBalances();
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [activeWallet, refreshBalances]);
+
+  // Idle auto-lock monitor
+  useEffect(() => {
+    if (!activeWallet || autoLockMinutes <= 0) return;
+
+    const markActivity = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', markActivity);
+    window.addEventListener('keydown', markActivity);
+
+    const timer = setInterval(() => {
+      const idleMs = Date.now() - lastActivityRef.current;
+      if (idleMs >= autoLockMinutes * 60_000) {
+        disconnect();
+      }
+    }, 15000);
+
+    return () => {
+      window.removeEventListener('pointerdown', markActivity);
+      window.removeEventListener('keydown', markActivity);
+      clearInterval(timer);
+    };
+  }, [activeWallet, autoLockMinutes, disconnect]);
 
   return (
     <WalletContext.Provider
@@ -206,6 +581,22 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         setSelectedVpn,
         isLoading,
         error,
+        syncError,
+        isLocked,
+        hasPinConfigured,
+        isDecoy,
+        incognitoMode,
+        customChains,
+        customTokens,
+        autoLockMinutes,
+        torBackendActive,
+        lastSyncedAt,
+        clearError,
+        unlockWallet,
+        setupPin,
+        changePin,
+        setIncognitoMode,
+        setAutoLockMinutes,
         createWallet,
         importWallet,
         importFromPrivateKey,
@@ -214,18 +605,16 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         renameWallet,
         setSelectedChain,
         refreshBalances,
+        refreshTorStatus,
         disconnect,
+        wipeAllData,
+        addChain,
+        removeChain,
+        importCustomToken,
+        deleteCustomToken,
       }}
     >
       {children}
     </WalletContext.Provider>
   );
-}
-
-export function useWallet() {
-  const context = useContext(WalletContext);
-  if (!context) {
-    throw new Error('useWallet must be used within a WalletProvider');
-  }
-  return context;
 }

@@ -1,18 +1,15 @@
-name: coinwallet
+name: hollowallet
 services:
   - type: web
-    name: coinwallet
-    env: node
-    buildCommand: npm install && npm run build
-    startCommand: node server/index.js
+    name: hollowallet
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 10000
       - key: TOR_PROXY
-        value: socks5://localhost:9050
-        description: Tor proxy URL - set your own Tor relay for VPN functionality
-      - key: ALLOWED_HOSTS
-        value: etherscan.io,bscscan.com,polygonscan.com,arbiscan.io,optimistic.etherscan.io,snowtrace.io,basescan.org,blockstream.info,api.trongrid.io,tronscan.org,solscan.io,blockchair.com
+        value: socks5h://localhost:9050
+        description: Local Tor SOCKS5h daemon bundled in Dockerfile
     autoDeploy: true
