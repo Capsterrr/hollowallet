@@ -1,8 +1,9 @@
-name: hollowallet
 services:
   - type: web
     name: hollowallet
     runtime: docker
+    plan: free
+    region: oregon
     dockerfilePath: ./Dockerfile
     envVars:
       - key: NODE_ENV
