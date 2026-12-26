@@ -1,1 +1,27 @@
-{"buildCommand": "npm run build", "devCommand": "npm run dev", "installCommand": "npm install --legacy-peer-deps", "framework": "vite", "outputDirectory": "dist"}
+{
+  "buildCommand": "npm run build",
+  "devCommand": "npm run dev",
+  "installCommand": "npm ci",
+  "framework": "vite",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests; connect-src 'self' https://hollowallet-s90m.onrender.com https://eth.llamarpc.com https://ethereum-rpc.publicnode.com https://1rpc.io https://bsc-dataseed.binance.org https://bsc-rpc.publicnode.com https://polygon-rpc.com https://polygon-bor-rpc.publicnode.com https://arb1.arbitrum.io https://arbitrum-one-rpc.publicnode.com https://mainnet.optimism.io https://optimism-rpc.publicnode.com https://api.avax.network https://avalanche-c-chain-rpc.publicnode.com https://mainnet.base.org https://base-rpc.publicnode.com https://api.etherscan.io https://eth.blockscout.com https://polygon.blockscout.com https://arbitrum.blockscout.com https://optimism.blockscout.com https://base.blockscout.com https://api.coingecko.com https://api.mainnet-beta.solana.com https://blockstream.info https://api.trongrid.io https:"
+        },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        { "key": "Strict-Transport-Security", "value": "max-age=63072000; includeSubDomains; preload" },
+        { "key": "Permissions-Policy", "value": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()" }
+      ]
+    },
+    {
+      "source": "/assets/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+    }
+  ]
+}

@@ -9,6 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 const PORT = process.env.PORT || 10000;
 
@@ -50,10 +51,18 @@ const DEFAULT_ALLOWED_HOSTS = [
 
 const ALLOWED_HOSTS = process.env.ALLOWED_HOSTS || DEFAULT_ALLOWED_HOSTS;
 const ALLOWED_HOSTS_LIST = ALLOWED_HOSTS.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
-const ALLOWED_ORIGINS_LIST = (process.env.ALLOWED_ORIGINS || '')
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
+// Always trust the official Vercel frontend origin so Tor proxying works cross-origin when
+// VITE_API_BASE_URL points at Render; ALLOWED_ORIGINS adds further explicit origins.
+const DEFAULT_ALLOWED_ORIGINS = ['https://hollowallet.vercel.app'];
+const ALLOWED_ORIGINS_LIST = Array.from(
+  new Set([
+    ...DEFAULT_ALLOWED_ORIGINS,
+    ...(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean),
+  ])
+);
 
 let proxyAgent = null;
 let torHost = 'localhost';
@@ -114,11 +123,17 @@ const ALLOWED_RPC_METHODS = new Set([
 ]);
 
 function isPrivateOrLoopbackHost(hostname) {
-  const lower = hostname.toLowerCase();
-  if (lower === 'localhost' || lower === '::1' || lower.endsWith('.local')) return true;
-  if (/^127\./.test(lower) || /^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (lower === 'localhost' || lower === '::1' || lower === '::' || lower.endsWith('.local')) return true;
+  if (
+    /^(?:127|10|0)\./.test(lower) ||
+    /^192\.168\./.test(lower) ||
+    /^169\.254\./.test(lower) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(lower)
+  ) {
     return true;
   }
+  if (/^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower)) return true;
   const match172 = lower.match(/^172\.(\d+)\./);
   if (match172) {
     const second = parseInt(match172[1], 10);
@@ -130,7 +145,7 @@ function isPrivateOrLoopbackHost(hostname) {
 export function isAllowedHost(url) {
   try {
     const urlObj = new URL(url);
-    if (urlObj.protocol !== 'https:' && urlObj.protocol !== 'http:') {
+    if (urlObj.protocol !== 'https:') {
       return false;
     }
     const hostname = urlObj.hostname.toLowerCase();
@@ -143,12 +158,42 @@ export function isAllowedHost(url) {
   }
 }
 
+const PROXY_RESPONSE_CONFIG = {
+  // Never follow redirects: a permitted host could redirect to a private or non-allowlisted target.
+  maxRedirects: 0,
+  validateStatus: (status) => status >= 200 && status < 300,
+  maxContentLength: 2 * 1024 * 1024,
+  maxBodyLength: 2 * 1024 * 1024,
+};
+
+function upstreamErrorStatus(error, fallback = 502) {
+  const status = error?.response?.status;
+  if (typeof status === 'number' && status >= 400 && status <= 599) {
+    return status;
+  }
+  return fallback;
+}
+
 export function isAllowedRpcPayload(data) {
-  if (!data) return false;
+  if (!data || typeof data !== 'object') return false;
   const items = Array.isArray(data) ? data : [data];
-  return items.every(
-    (item) => item && item.jsonrpc === '2.0' && typeof item.method === 'string' && ALLOWED_RPC_METHODS.has(item.method)
-  );
+  // Reject empty batches and bound batch size so a single request cannot fan out unlimited upstream calls.
+  if (items.length === 0 || items.length > 10) return false;
+  return items.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    if (item.jsonrpc !== '2.0' || typeof item.method !== 'string' || !ALLOWED_RPC_METHODS.has(item.method)) {
+      return false;
+    }
+    if (item.params !== undefined) {
+      const p = item.params;
+      const isPlainObject = typeof p === 'object' && p !== null && !Array.isArray(p);
+      if (!Array.isArray(p) && !isPlainObject) return false;
+    }
+    if (item.id !== undefined && item.id !== null) {
+      if (typeof item.id !== 'string' && typeof item.id !== 'number') return false;
+    }
+    return true;
+  });
 }
 
 // Same-origin and explicit allowlisted-origin CORS check
@@ -186,15 +231,20 @@ app.use((req, res, next) => {
 });
 
 app.use((req, res, next) => {
+  res.removeHeader('X-Powered-By');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('X-XSS-Protection', '0');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(), usb=()');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https:; connect-src 'self' https://eth.llamarpc.com https://ethereum-rpc.publicnode.com https://1rpc.io https://bsc-dataseed.binance.org https://bsc-rpc.publicnode.com https://polygon-rpc.com https://polygon-bor-rpc.publicnode.com https://arb1.arbitrum.io https://arbitrum-one-rpc.publicnode.com https://mainnet.optimism.io https://optimism-rpc.publicnode.com https://api.avax.network https://avalanche-c-chain-rpc.publicnode.com https://mainnet.base.org https://base-rpc.publicnode.com https://api.etherscan.io https://eth.blockscout.com https://polygon.blockscout.com https://arbitrum.blockscout.com https://optimism.blockscout.com https://base.blockscout.com https://api.coingecko.com https://api.mainnet-beta.solana.com https://blockstream.info https://api.trongrid.io;"
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests; connect-src 'self' https://eth.llamarpc.com https://ethereum-rpc.publicnode.com https://1rpc.io https://bsc-dataseed.binance.org https://bsc-rpc.publicnode.com https://polygon-rpc.com https://polygon-bor-rpc.publicnode.com https://arb1.arbitrum.io https://arbitrum-one-rpc.publicnode.com https://mainnet.optimism.io https://optimism-rpc.publicnode.com https://api.avax.network https://avalanche-c-chain-rpc.publicnode.com https://mainnet.base.org https://base-rpc.publicnode.com https://api.etherscan.io https://eth.blockscout.com https://polygon.blockscout.com https://arbitrum.blockscout.com https://optimism.blockscout.com https://base.blockscout.com https://api.coingecko.com https://api.mainnet-beta.solana.com https://blockstream.info https://api.trongrid.io https:;"
   );
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
   next();
 });
 
@@ -307,6 +357,7 @@ app.get('/api/proxy', async (req, res) => {
 
   try {
     const response = await axios.get(url, {
+      ...PROXY_RESPONSE_CONFIG,
       httpAgent: proxyAgent,
       httpsAgent: proxyAgent,
       timeout: 30000,
@@ -317,8 +368,7 @@ app.get('/api/proxy', async (req, res) => {
     });
     res.json(response.data);
   } catch (error) {
-    const status = error?.response?.status || 502;
-    res.status(status).json({ error: 'Failed to fetch upstream resource' });
+    res.status(upstreamErrorStatus(error)).json({ error: 'Failed to fetch upstream resource' });
   }
 });
 
@@ -347,6 +397,7 @@ app.post('/api/proxy', async (req, res) => {
 
   try {
     const response = await axios({
+      ...PROXY_RESPONSE_CONFIG,
       method: 'POST',
       url,
       data,
@@ -361,8 +412,7 @@ app.post('/api/proxy', async (req, res) => {
     });
     res.json(response.data);
   } catch (error) {
-    const status = error?.response?.status || 502;
-    res.status(status).json({ error: 'Failed to fetch upstream RPC resource' });
+    res.status(upstreamErrorStatus(error)).json({ error: 'Failed to fetch upstream RPC resource' });
   }
 });
 

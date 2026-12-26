@@ -1,0 +1,16 @@
+node_modules
+dist
+dist-ssr
+.git
+.gitignore
+.vercel
+.env
+.env.*
+!.env.example
+*.log
+logs
+.vscode
+.idea
+.DS_Store
+deploy.ps1
+.audit-*

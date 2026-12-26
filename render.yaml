@@ -11,6 +11,9 @@ services:
       - key: PORT
         value: 10000
       - key: TOR_PROXY
-        value: socks5h://localhost:9050
+        value: socks5h://127.0.0.1:9050
         description: Local Tor SOCKS5h daemon bundled in Dockerfile
+      - key: ALLOWED_ORIGINS
+        value: https://hollowallet.vercel.app
+        description: Allow the official Vercel frontend to call /api/proxy cross-origin
     autoDeploy: true

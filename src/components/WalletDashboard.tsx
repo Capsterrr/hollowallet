@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { utils as ethersUtils } from 'ethers';
+import { utils as ethersUtils, constants as ethersConstants } from 'ethers';
 import {
   Box,
   Typography,
@@ -86,12 +86,19 @@ import {
   sendTransaction,
   sendTokenTransaction,
   validateAddress,
+  getAmountValidationError,
+  isZeroAddress,
+  isContractAddress,
   getTransactionHistory,
   estimateGas,
   getNFTs,
   DAPPS,
   getAllChains,
   getAllTokens,
+  POPULAR_TOKENS,
+  safeExplorerTxUrl,
+  verifyCustomChainRpc,
+  SWAP_QUOTE_TTL_MS,
   deriveBIP85Seed,
   splitMnemonic,
   reconstructMnemonic,
@@ -114,7 +121,29 @@ import {
   type SwapQuote,
   type StakeInfo,
   type TxExecutionResult,
+  type WalletData,
 } from '../utils/crypto';
+
+interface SendSnapshot {
+  walletAddress: string;
+  recipient: string;
+  amount: string;
+  tokenSymbol: string;
+  tokenAddress: string;
+  tokenDecimals: number;
+  isNative: boolean;
+  chainKey: string;
+  chainName: string;
+  chainId: number;
+  chainSymbol: string;
+  explorer: string;
+  feeBreakdown: ReturnType<typeof calculateFeeBreakdown>;
+  decoded: { method: string; explanation: string };
+  isLookalike: boolean;
+  isContract: boolean;
+  estimatedGas: string;
+  gasSpeed: 'slow' | 'standard' | 'fast';
+}
 
 const EMOJIS = ['🛡️', '🧅', '🔑', '🔐', '🦁', '🦅', '🍀', '🌌', '🌋', '🛸', '🪐', '🦉'];
 
@@ -206,6 +235,9 @@ export function WalletDashboard() {
 
   // Forms
   const [sendForm, setSendForm] = useState({ to: '', amount: '', tokenSymbol: '' });
+  const [sendSnapshot, setSendSnapshot] = useState<SendSnapshot | null>(null);
+  const [chainAddError, setChainAddError] = useState<string | null>(null);
+  const [addingChain, setAddingChain] = useState(false);
   const [customChainForm, setCustomChainForm] = useState({
     name: '',
     symbol: '',
@@ -224,6 +256,7 @@ export function WalletDashboard() {
   const [swapForm, setSwapForm] = useState({ fromToken: '', toToken: '', amount: '' });
   const [slippageBps, setSlippageBps] = useState<number>(100);
   const [swapQuote, setSwapQuote] = useState<SwapQuote | null>(null);
+  const [swapQuoteKey, setSwapQuoteKey] = useState<string | null>(null);
   const [loadingQuote, setLoadingQuote] = useState(false);
   const [stakeForm, setStakeForm] = useState({ validator: 'Lido', amount: '' });
   const [stakeOptions, setStakeOptions] = useState<StakeInfo[]>([]);
@@ -231,6 +264,8 @@ export function WalletDashboard() {
   // Wallet rename / import / PIN change states
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<WalletData | null>(null);
+  const [manageError, setManageError] = useState<string | null>(null);
   const [inAppImportMode, setInAppImportMode] = useState<'mnemonic' | 'privateKey'>('mnemonic');
   const [inAppImportInput, setInAppImportInput] = useState('');
   const [inAppImportName, setInAppImportName] = useState('');
@@ -248,6 +283,10 @@ export function WalletDashboard() {
   const [bip85WordCount, setBip85WordCount] = useState<12 | 24>(12);
   const [bip85ChildSeed, setBip85ChildSeed] = useState('');
   const [bip85Error, setBip85Error] = useState<string | null>(null);
+  const [bip85Pin, setBip85Pin] = useState('');
+  const [sssPin, setSssPin] = useState('');
+  const [sssSplitError, setSssSplitError] = useState<string | null>(null);
+  const [sssReconstructError, setSssReconstructError] = useState<string | null>(null);
   const [sssShares, setSssShares] = useState<string[]>([]);
   const [sssInputShares, setSssInputShares] = useState<string[]>(['', '']);
   const [reconstructedSeed, setReconstructedSeed] = useState('');
@@ -258,10 +297,25 @@ export function WalletDashboard() {
   const [gasSpeed, setGasSpeed] = useState<'slow' | 'standard' | 'fast'>('standard');
   const [txError, setTxError] = useState<string | null>(null);
   const [decodedTx, setDecodedTx] = useState<{ method: string; explanation: string } | null>(null);
+  const [recipientIsContract, setRecipientIsContract] = useState(false);
+  const [recipientIsLookalike, setRecipientIsLookalike] = useState(false);
 
   // Staking & Swapping states
   const [staking, setStaking] = useState(false);
   const [swapping, setSwapping] = useState(false);
+  const [stakeSnapshot, setStakeSnapshot] = useState<{
+    walletAddress: string;
+    validator: string;
+    amount: string;
+    contractAddress: string;
+    chainKey: string;
+    chainName: string;
+    chainId: number;
+  } | null>(null);
+  const sendingRef = useRef(false);
+  const reviewingRef = useRef(false);
+  const swappingRef = useRef(false);
+  const stakingRef = useRef(false);
   const [torError, setTorError] = useState<string | null>(null);
   const [togglingTor, setTogglingTor] = useState(false);
 
@@ -278,15 +332,72 @@ export function WalletDashboard() {
   const [receiveQrDataUrl, setReceiveQrDataUrl] = useState<string>('');
   const [receiveAmount, setReceiveAmount] = useState<string>('');
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [scanActive, setScanActive] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const clipboardTimerRef = useRef<number | null>(null);
 
   // Anchor menus & tabs
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const [chainAnchorEl, setChainAnchorEl] = useState<null | HTMLElement>(null);
   const [tabValue, setTabValue] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
+
+  const showSendRef = useRef(false);
+  showSendRef.current = showSend;
+  const activeWalletRef = useRef(activeWallet?.address);
+  activeWalletRef.current = activeWallet?.address;
+
+  // Reset chain-bound form selections whenever the active network changes so a token
+  // selected on one chain can never silently resolve to another asset (or native gas).
+  useEffect(() => {
+    const nextChain = getAllChains()[selectedChain];
+    const nativeSymbol = nextChain?.symbol || 'ETH';
+    setSendForm((prev) => {
+      if (prev.tokenSymbol === nativeSymbol) return prev;
+      if (!showSendRef.current) return { ...prev, to: '', amount: '', tokenSymbol: nativeSymbol };
+      // Keep recipient/amount only when a QR flow just populated them for the new chain's native asset.
+      return { ...prev, amount: '', tokenSymbol: nativeSymbol };
+    });
+    setSwapForm({ fromToken: '', toToken: '', amount: '' });
+    setSwapQuote(null);
+    setSwapQuoteKey(null);
+    setLoadingQuote(false);
+    setRecipientIsContract(false);
+    setRecipientIsLookalike(false);
+    setTxError(null);
+  }, [selectedChain]);
+
+  useEffect(() => {
+    return () => {
+      if (clipboardTimerRef.current) window.clearTimeout(clipboardTimerRef.current);
+    };
+  }, []);
+
+  const swapQuoteRequestKey = useMemo(
+    () =>
+      JSON.stringify({
+        chain: selectedChain,
+        fromToken: swapForm.fromToken,
+        toToken: swapForm.toToken,
+        amount: swapForm.amount.trim(),
+        slippageBps,
+        useTor,
+        sender: activeWallet?.address || '',
+      }),
+    [
+      selectedChain,
+      swapForm.fromToken,
+      swapForm.toToken,
+      swapForm.amount,
+      slippageBps,
+      useTor,
+      activeWallet?.address,
+    ]
+  );
+
+  const activeSwapQuote = swapQuote && swapQuoteKey === swapQuoteRequestKey ? swapQuote : null;
 
   const loadTransactions = useCallback(async () => {
     if (!activeWallet) return;
@@ -325,23 +436,31 @@ export function WalletDashboard() {
     };
   }, [showStake, selectedChain]);
 
-  // Generate a chain-aware EIP-681 receive request whenever the modal or amount changes
+  const receiveAmountError = useMemo(() => {
+    if (!receiveAmount.trim() || !activeChain?.isEvm) return null;
+    return getAmountValidationError(receiveAmount, activeChain.decimals);
+  }, [receiveAmount, activeChain?.isEvm, activeChain?.decimals]);
+
+  // Generate a chain-aware EIP-681 receive request whenever the modal or amount changes.
+  // If a requested amount is invalid, never silently emit an address-only QR for that amount.
   useEffect(() => {
     if (!showReceive || !activeWallet?.address) return;
     let cancelled = false;
-    let payload = activeWallet.address;
-    if (activeChain?.isEvm) {
-      const query: string[] = [];
-      const amt = parseFloat(receiveAmount);
-      if (!isNaN(amt) && amt > 0 && activeChain.decimals >= 0) {
-        try {
-          query.push(`value=${ethersUtils.parseUnits(receiveAmount, activeChain.decimals).toString()}`);
-        } catch {
-          // Ignore amounts with too many decimals for the URI and encode the address only.
-        }
-      }
-      payload = `ethereum:${activeWallet.address}@${activeChain.chainId}${query.length ? `?${query.join('&')}` : ''}`;
+    if (!activeChain?.isEvm || receiveAmountError) {
+      setReceiveQrDataUrl('');
+      return;
     }
+    let payload = activeWallet.address;
+    const query: string[] = [];
+    if (receiveAmount.trim()) {
+      try {
+        query.push(`value=${ethersUtils.parseUnits(receiveAmount.trim(), activeChain.decimals).toString()}`);
+      } catch {
+        setReceiveQrDataUrl('');
+        return;
+      }
+    }
+    payload = `ethereum:${activeWallet.address}@${activeChain.chainId}${query.length ? `?${query.join('&')}` : ''}`;
     void QRCode.toDataURL(payload, {
       width: 220,
       margin: 2,
@@ -364,22 +483,37 @@ export function WalletDashboard() {
     activeChain?.isEvm,
     activeChain?.decimals,
     receiveAmount,
+    receiveAmountError,
   ]);
 
-  // Debounced live Swap quote
+  // Debounced live Swap quote. Any input change immediately invalidates the prior quote.
   useEffect(() => {
-    if (!showSwap || !swapForm.fromToken || !swapForm.toToken || !swapForm.amount) {
-      setSwapQuote(null);
+    setSwapQuote(null);
+    setSwapQuoteKey(null);
+
+    if (!showSwap || !swapForm.fromToken || !swapForm.toToken || !swapForm.amount.trim()) {
+      setLoadingQuote(false);
       return;
     }
-    const amt = parseFloat(swapForm.amount);
-    if (isNaN(amt) || amt <= 0) {
-      setSwapQuote(null);
+    if (swapForm.fromToken === swapForm.toToken) {
+      setLoadingQuote(false);
+      return;
+    }
+    const chainTokens = POPULAR_TOKENS[selectedChain] || [];
+    const fromToken = chainTokens.find((t) => t.symbol === swapForm.fromToken);
+    const toToken = chainTokens.find((t) => t.symbol === swapForm.toToken);
+    if (!fromToken || !toToken) {
+      setLoadingQuote(false);
+      return;
+    }
+    if (getAmountValidationError(swapForm.amount, fromToken.decimals)) {
+      setLoadingQuote(false);
       return;
     }
 
     let cancelled = false;
     setLoadingQuote(true);
+    const requestKey = swapQuoteRequestKey;
     const timer = setTimeout(() => {
       void getSwapQuote(
         swapForm.fromToken,
@@ -389,19 +523,86 @@ export function WalletDashboard() {
         useTor,
         slippageBps,
         activeWallet?.address
-      ).then((q) => {
-        if (!cancelled) {
-          setSwapQuote(q);
-          setLoadingQuote(false);
-        }
-      });
+      )
+        .then((q) => {
+          if (!cancelled && requestKey === swapQuoteRequestKey) {
+            setSwapQuote(q);
+            setSwapQuoteKey(q ? requestKey : null);
+            setLoadingQuote(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSwapQuote(null);
+            setSwapQuoteKey(null);
+            setLoadingQuote(false);
+          }
+        });
     }, 350);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [showSwap, swapForm, selectedChain, useTor, slippageBps, activeWallet?.address]);
+  }, [
+    showSwap,
+    swapForm,
+    selectedChain,
+    useTor,
+    slippageBps,
+    activeWallet?.address,
+    swapQuoteRequestKey,
+  ]);
+
+  // Applies a scanned payment QR. Network mismatches are resolved explicitly (or blocked),
+  // never silently ignored, and the send asset is reset to the target network's native coin.
+  const applyScannedQr = useCallback(
+    (raw: string): string | null => {
+      const parsed = parseQRCode(raw);
+      if (!parsed) return 'QR code does not contain a valid EVM address or payment request';
+      if (isZeroAddress(parsed.address)) return 'QR code points to the zero address and cannot be used';
+
+      const chains = getAllChains();
+      let targetChainKey = selectedChain;
+      let targetChain = chains[selectedChain];
+      let switchedFrom: string | null = null;
+
+      if (parsed.chainId !== undefined) {
+        const match = Object.entries(chains).find(
+          ([, chain]) => chain.isEvm && chain.chainId === parsed.chainId
+        );
+        if (!match) {
+          return `QR code specifies unsupported Chain ID ${parsed.chainId}. No asset was filled in.`;
+        }
+        targetChainKey = match[0];
+        targetChain = match[1];
+        if (targetChainKey !== selectedChain) {
+          switchedFrom = chains[selectedChain]?.name || selectedChain;
+        }
+      }
+      if (!targetChain || !targetChain.isEvm) return 'Selected network configuration is unavailable';
+
+      if (switchedFrom) {
+        setSelectedChain(targetChainKey);
+        setScanNotice(
+          `QR payment request is for ${targetChain.name} (Chain ID ${parsed.chainId}). Switched from ${switchedFrom} to ${targetChain.name} and reset the asset to ${targetChain.symbol}. Review every detail before sending.`
+        );
+      } else {
+        setScanNotice(null);
+      }
+
+      // Always replace the amount (never retain a stale amount from an earlier form) and
+      // reset the asset to the target chain's native coin.
+      setSendForm((prev) => ({
+        ...prev,
+        to: parsed.address,
+        amount: parsed.amount !== undefined ? parsed.amount : '',
+        tokenSymbol: targetChain.symbol,
+      }));
+      return null;
+    },
+    [selectedChain, setSelectedChain]
+  );
 
   // Live Camera QR scanner lifecycle
   useEffect(() => {
@@ -444,16 +645,16 @@ export function WalletDashboard() {
               const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
               const decoded = jsQR(imgData.data, imgData.width, imgData.height);
               if (decoded?.data) {
-                const parsed = parseQRCode(decoded.data);
-                if (parsed) {
-                  setSendForm((prev) => ({
-                    ...prev,
-                    to: parsed.address,
-                    amount: parsed.amount || prev.amount,
-                  }));
+                const qrError = applyScannedQr(decoded.data);
+                if (!qrError) {
                   setShowScanModal(false);
                   return;
                 }
+                stopped = true;
+                if (stream) stream.getTracks().forEach((track) => track.stop());
+                setScanActive(false);
+                setScanError(qrError);
+                return;
               }
             }
           }
@@ -474,7 +675,7 @@ export function WalletDashboard() {
         stream.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [showScanModal]);
+  }, [showScanModal, applyScannedQr]);
 
   const handleQrImageUpload = (file: File) => {
     setScanError(null);
@@ -497,16 +698,11 @@ export function WalletDashboard() {
           setScanError('No valid QR code found in image');
           return;
         }
-        const parsed = parseQRCode(code.data);
-        if (!parsed) {
-          setScanError('QR code does not contain a valid EVM address');
+        const qrError = applyScannedQr(code.data);
+        if (qrError) {
+          setScanError(qrError);
           return;
         }
-        setSendForm((prev) => ({
-          ...prev,
-          to: parsed.address,
-          amount: parsed.amount || prev.amount,
-        }));
         setShowScanModal(false);
       };
       img.src = String(reader.result);
@@ -516,25 +712,45 @@ export function WalletDashboard() {
 
   const copyAddress = () => {
     if (!activeWallet?.address) return;
-    void navigator.clipboard.writeText(activeWallet.address);
+    const addressToCopy = activeWallet.address;
+    void navigator.clipboard.writeText(addressToCopy);
+    if (clipboardTimerRef.current) window.clearTimeout(clipboardTimerRef.current);
     setCopied(true);
     setClipboardAlert(true);
-    setTimeout(() => {
-      void navigator.clipboard.writeText('');
-      setClipboardAlert(false);
+    clipboardTimerRef.current = window.setTimeout(() => {
+      clipboardTimerRef.current = null;
+      void (async () => {
+        try {
+          // Only clear the clipboard if it still holds the address we copied.
+          const current = await navigator.clipboard.readText();
+          if (current.trim().toLowerCase() === addressToCopy.toLowerCase()) {
+            await navigator.clipboard.writeText('');
+          }
+        } catch {
+          // Clipboard permission unavailable: never overwrite the user's unrelated clipboard contents.
+        }
+        setClipboardAlert(false);
+      })();
     }, 30000);
-    setTimeout(() => setCopied(false), 2000);
+    window.setTimeout(() => setCopied(false), 2000);
   };
 
   const tokens = useMemo(() => getAllTokens(selectedChain), [selectedChain]);
+  const swapTokens = useMemo(() => POPULAR_TOKENS[selectedChain] || [], [selectedChain]);
   const chainTokenBalances = useMemo(() => tokenBalances[selectedChain] || {}, [tokenBalances, selectedChain]);
+
+  const swapAmountError = useMemo(() => {
+    const fromToken = swapTokens.find((tok) => tok.symbol === swapForm.fromToken);
+    if (!fromToken || !swapForm.amount.trim()) return null;
+    return getAmountValidationError(swapForm.amount, fromToken.decimals);
+  }, [swapTokens, swapForm.fromToken, swapForm.amount]);
 
   const tokensWithPrices: TokenWithPrice[] = useMemo(() => {
     return tokens.map((token) => {
       const isNative = isNativeTokenAddress(token.address);
       const balance = isNative
         ? balances[selectedChain] || '0'
-        : chainTokenBalances[token.symbol] || '0';
+        : chainTokenBalances[token.address.toLowerCase()] || '0';
 
       const tokenPrice = prices[token.symbol]?.usd || (isNative ? prices[activeChain?.symbol]?.usd || 0 : 0);
       const change24h = prices[token.symbol]?.change24h || (isNative ? prices[activeChain?.symbol]?.change24h || 0 : 0);
@@ -572,141 +788,229 @@ export function WalletDashboard() {
     return weighted / totalPortfolioValue;
   }, [totalPortfolioValue, tokensWithPrices, prices, activeChain?.symbol]);
 
-  const selectedSendToken = useMemo(() => {
-    return (
-      tokens.find((t) => t.symbol === sendForm.tokenSymbol) || {
-        symbol: activeChain?.symbol || 'ETH',
-        name: activeChain?.name || 'Ethereum',
-        address: '0x0000000000000000000000000000000000000000',
-        decimals: activeChain?.decimals || 18,
-      }
-    );
-  }, [tokens, sendForm.tokenSymbol, activeChain]);
+  const selectedSendToken = useMemo(
+    () => tokens.find((t) => t.symbol === sendForm.tokenSymbol) || null,
+    [tokens, sendForm.tokenSymbol]
+  );
 
   const sendFeeBreakdown = useMemo(() => {
     return calculateFeeBreakdown(
       sendForm.amount || '0',
-      selectedSendToken.decimals,
+      selectedSendToken?.decimals ?? activeChain?.decimals ?? 18,
       selectedChain,
       'send',
       activeWallet?.address
     );
-  }, [sendForm.amount, selectedSendToken.decimals, selectedChain, activeWallet?.address]);
+  }, [sendForm.amount, selectedSendToken?.decimals, activeChain?.decimals, selectedChain, activeWallet?.address]);
+
+  const isLookalikeRecipient = useCallback(
+    (recipient: string): boolean => {
+      const own = activeWallet?.address?.toLowerCase();
+      const target = recipient.trim().toLowerCase();
+      if (!own || !target || target === own) return false;
+      return (
+        target.length === own.length &&
+        target.slice(0, 4) === own.slice(0, 4) &&
+        target.slice(-4) === own.slice(-4)
+      );
+    },
+    [activeWallet?.address]
+  );
 
   const handleSend = async () => {
-    if (!activeWallet || !isEvm) {
+    if (reviewingRef.current || sendingRef.current) return;
+    if (!activeWallet || !isEvm || !activeChain) {
       setTxError(`Sending is not yet supported on ${activeChain?.name}`);
       return;
     }
-    if (!validateAddress(sendForm.to)) {
+    const recipient = sendForm.to.trim();
+    if (isZeroAddress(recipient)) {
+      setTxError('Recipient cannot be the zero address');
+      return;
+    }
+    if (!validateAddress(recipient)) {
       setTxError('Invalid recipient EVM address');
       return;
     }
-
-    const amountNum = parseFloat(sendForm.amount);
-    if (isNaN(amountNum) || amountNum <= 0) {
-      setTxError('Enter an amount greater than zero');
+    if (!selectedSendToken) {
+      setTxError(`Selected asset is not available on ${activeChain?.name}. Choose an asset.`);
+      return;
+    }
+    const amountError = getAmountValidationError(sendForm.amount, selectedSendToken.decimals);
+    if (amountError) {
+      setTxError(amountError);
       return;
     }
 
     const isNative = isNativeTokenAddress(selectedSendToken.address);
-    const availableBal = parseFloat(
-      isNative ? balances[selectedChain] || '0' : chainTokenBalances[selectedSendToken.symbol] || '0'
-    );
-    const totalNeeded = parseFloat(sendFeeBreakdown.grossAmount) || amountNum;
+    const availableBal =
+      parseFloat(
+        isNative
+          ? balances[selectedChain] || '0'
+          : chainTokenBalances[selectedSendToken.address.toLowerCase()] || '0'
+      ) || 0;
+    const totalNeeded = parseFloat(sendFeeBreakdown.grossAmount) || 0;
     if (totalNeeded > availableBal) {
       setTxError(`Insufficient ${selectedSendToken.symbol} balance (${formatBalance(String(availableBal))} available)`);
       return;
     }
 
+    const chainSnapshot = {
+      chainKey: selectedChain,
+      chainName: activeChain.name,
+      chainId: activeChain.chainId,
+      chainSymbol: activeChain.symbol,
+      explorer: activeChain.explorer,
+    };
+    const decoded = isNative
+      ? {
+          method: `Transfer Native ${chainSnapshot.chainSymbol}`,
+          explanation: `Send ${sendForm.amount} ${chainSnapshot.chainSymbol} to ${recipient} on ${chainSnapshot.chainName} (Chain ID ${chainSnapshot.chainId}).`,
+        }
+      : {
+          method: 'ERC20: transfer(address to, uint256 value)',
+          explanation: `Call ${selectedSendToken.symbol} contract (${selectedSendToken.address}) to transfer ${sendForm.amount} ${selectedSendToken.symbol} to ${recipient} on ${chainSnapshot.chainName} (Chain ID ${chainSnapshot.chainId}).`,
+        };
+    const lookalike = isLookalikeRecipient(recipient);
+
+    reviewingRef.current = true;
     setSending(true);
     setTxError(null);
+    setDecodedTx(decoded);
+    setRecipientIsLookalike(lookalike);
 
     try {
-      const gas = await estimateGas(
-        activeWallet.address,
-        sendForm.to,
-        sendForm.amount,
-        selectedChain,
-        useTor,
-        isNative ? undefined : selectedSendToken.address
-      );
-      setEstimatedGas(gas);
-
-      if (isNative) {
-        setDecodedTx({
-          method: `Transfer Native ${activeChain?.symbol}`,
-          explanation: `Send ${sendForm.amount} ${activeChain?.symbol} to ${formatAddress(sendForm.to)} on ${activeChain?.name} (Chain ID ${activeChain?.chainId}).`,
-        });
-      } else {
-        setDecodedTx({
-          method: 'ERC20: transfer(address to, uint256 value)',
-          explanation: `Call ${selectedSendToken.symbol} contract (${formatAddress(selectedSendToken.address)}) to transfer ${sendForm.amount} ${selectedSendToken.symbol} to ${formatAddress(sendForm.to)}.`,
-        });
+      const [gas, contractRecipient] = await Promise.all([
+        estimateGas(
+          activeWallet.address,
+          recipient,
+          sendForm.amount,
+          chainSnapshot.chainKey,
+          useTor,
+          isNative ? undefined : selectedSendToken.address
+        ),
+        isContractAddress(recipient, chainSnapshot.chainKey, useTor),
+      ]);
+      // Abort review if the user switched networks or wallets while checks were in flight.
+      if (activeWallet.address !== (activeWalletRef.current || activeWallet.address)) {
+        setTxError('Wallet changed during review. Re-open Send to review the transfer again.');
+        return;
       }
+      setEstimatedGas(gas);
+      setRecipientIsContract(contractRecipient);
+      setSendSnapshot({
+        walletAddress: activeWallet.address,
+        recipient,
+        amount: sendForm.amount,
+        tokenSymbol: selectedSendToken.symbol,
+        tokenAddress: selectedSendToken.address,
+        tokenDecimals: selectedSendToken.decimals,
+        isNative,
+        ...chainSnapshot,
+        feeBreakdown: sendFeeBreakdown,
+        decoded,
+        isLookalike: lookalike,
+        isContract: contractRecipient,
+        estimatedGas: gas,
+        gasSpeed,
+      });
       setShowConfirmTx(true);
-    } catch {
-      setEstimatedGas('0.001');
-      setShowConfirmTx(true);
+    } catch (e) {
+      // Fail closed: never open a confirmation screen with guessed gas or unverified contract status.
+      setShowConfirmTx(false);
+      setTxError(
+        `Pre-send simulation failed (${e instanceof Error ? e.message : 'RPC error'}). No transaction was created. Check connectivity and try again.`
+      );
     } finally {
       setSending(false);
+      reviewingRef.current = false;
     }
   };
 
   const handleConfirmSend = async () => {
-    if (!activeWallet) return;
+    if (sendingRef.current || !sendSnapshot || !activeWallet) return;
+    if (
+      activeWallet.address.toLowerCase() !== sendSnapshot.walletAddress.toLowerCase() ||
+      selectedChain !== sendSnapshot.chainKey
+    ) {
+      setShowConfirmTx(false);
+      setSendSnapshot(null);
+      setTxError('Network or active wallet changed since review. Please review the transaction again.');
+      return;
+    }
+    const snap = sendSnapshot;
+
+    sendingRef.current = true;
     setSending(true);
     setTxError(null);
 
     try {
-      const isNative = isNativeTokenAddress(selectedSendToken.address);
-      const result = isNative
+      const result = snap.isNative
         ? await sendTransaction(
             activeWallet.privateKey,
-            sendForm.to,
-            sendForm.amount,
-            selectedChain,
-            gasSpeed,
+            snap.recipient,
+            snap.amount,
+            snap.chainKey,
+            snap.gasSpeed,
             useTor
           )
         : await sendTokenTransaction(
             activeWallet.privateKey,
-            selectedSendToken.address,
-            sendForm.to,
-            sendForm.amount,
-            selectedChain,
-            gasSpeed,
-            useTor
+            snap.tokenAddress,
+            snap.recipient,
+            snap.amount,
+            snap.chainKey,
+            snap.gasSpeed,
+            useTor,
+            snap.tokenDecimals
           );
 
       const localTx: Transaction = {
         hash: result.hash,
-        from: activeWallet.address,
-        to: sendForm.to,
-        value: sendForm.amount,
-        symbol: isNative ? activeChain.symbol : selectedSendToken.symbol,
+        from: snap.walletAddress,
+        to: snap.recipient,
+        value: snap.feeBreakdown.netAmount,
+        symbol: snap.tokenSymbol,
         timestamp: Date.now(),
         status: result.status,
-        chain: selectedChain,
+        chain: snap.chainKey,
         feeHash: result.feeHash,
         feeAmount: result.feeAmount,
       };
       saveLocalTransaction(localTx);
 
+      const action = `${snap.feeBreakdown.netAmount} ${snap.tokenSymbol}`;
+      const title =
+        result.status === 'failed'
+          ? `${action} transfer failed`
+          : result.status === 'pending'
+            ? `${action} submitted (pending confirmation)`
+            : `${action} sent`;
       setLastTxBanner({
-        title: `${sendForm.amount} ${localTx.symbol} sent`,
+        title,
         result,
-        explorerUrl: activeChain.explorer,
+        explorerUrl: snap.explorer,
       });
       setShowConfirmTx(false);
+      setSendSnapshot(null);
       setShowSend(false);
-      setSendForm({ to: '', amount: '', tokenSymbol: activeChain.symbol });
+      setRecipientIsContract(false);
+      setRecipientIsLookalike(false);
+      setSendForm({ to: '', amount: '', tokenSymbol: activeChain?.symbol || 'ETH' });
       await refreshBalances();
     } catch (e) {
       setTxError(e instanceof Error ? e.message : 'Transaction failed');
     } finally {
       setSending(false);
+      sendingRef.current = false;
     }
+  };
+
+  const verifyCurrentVaultPin = async (pin: string): Promise<boolean> => {
+    if (!pin) return false;
+    const storedHash = localStorage.getItem(isDecoy ? 'decoyPinHash' : 'walletPinHash') || '';
+    if (!storedHash) return false;
+    return verifyPin(pin, storedHash);
   };
 
   const handleBIP85Generate = async () => {
@@ -716,29 +1020,91 @@ export function WalletDashboard() {
     }
     setBip85Error(null);
     try {
+      if (!(await verifyCurrentVaultPin(bip85Pin))) {
+        setBip85Error('Incorrect or missing wallet PIN. Enter your current vault PIN to derive a child seed.');
+        return;
+      }
       const seed = await deriveBIP85Seed(activeWallet.mnemonic, bip85Index, bip85WordCount);
       setBip85ChildSeed(seed);
+      setBip85Pin('');
     } catch (e) {
       setBip85Error(e instanceof Error ? e.message : 'Failed to derive BIP-85 child seed');
     }
   };
 
-  const handleSSSSplit = () => {
+  const handleSSSSplit = async () => {
     if (!activeWallet?.mnemonic) return;
+    setSssSplitError(null);
     try {
+      if (!(await verifyCurrentVaultPin(sssPin))) {
+        setSssSplitError('Incorrect or missing wallet PIN. Enter your current vault PIN to split your mnemonic.');
+        return;
+      }
       const shares = splitMnemonic(activeWallet.mnemonic, 2, 3);
       setSssShares(shares);
-    } catch {
+      setSssPin('');
+    } catch (e) {
       setSssShares([]);
+      setSssSplitError(e instanceof Error ? e.message : 'Failed to split mnemonic');
     }
   };
 
   const handleSSSReconstruct = () => {
+    setSssReconstructError(null);
     try {
-      const seed = reconstructMnemonic(sssInputShares.filter((s) => s.trim() !== ''));
+      const seed = reconstructMnemonic(sssInputShares.filter((s) => s.trim() !== '')).trim();
+      if (!isValidMnemonic(seed)) {
+        throw new Error(
+          'Reconstructed phrase is not a valid BIP-39 mnemonic (checksum failed). Shares may be mistyped, mismatched, or from different splits.'
+        );
+      }
       setReconstructedSeed(seed);
     } catch (e) {
-      setReconstructedSeed(e instanceof Error ? e.message : 'Reconstruction failed. Verify share validity.');
+      setReconstructedSeed('');
+      setSssReconstructError(e instanceof Error ? e.message : 'Reconstruction failed. Verify share validity.');
+    }
+  };
+
+  const handleAddCustomChain = async () => {
+    if (addingChain) return;
+    setChainAddError(null);
+    const rawChainId = customChainForm.chainId.trim();
+    if (!/^[0-9]+$/.test(rawChainId) || Number(rawChainId) <= 0 || !Number.isSafeInteger(Number(rawChainId))) {
+      setChainAddError('Chain ID must be a positive integer (it is never defaulted to Ethereum mainnet).');
+      return;
+    }
+    const chainId = Number(rawChainId);
+    const decimals = Number(customChainForm.decimals.trim() || '18');
+    const rpcUrl = customChainForm.rpcUrl.trim();
+    try {
+      const parsedRpc = new URL(rpcUrl);
+      if (parsedRpc.protocol !== 'https:' || parsedRpc.username || parsedRpc.password) {
+        throw new Error('RPC URL must be https:// and must not contain embedded credentials.');
+      }
+    } catch (e) {
+      setChainAddError(e instanceof Error ? e.message : 'Invalid RPC URL');
+      return;
+    }
+
+    setAddingChain(true);
+    try {
+      await verifyCustomChainRpc(rpcUrl, chainId);
+      addChain({
+        name: customChainForm.name.trim(),
+        symbol: customChainForm.symbol.trim(),
+        rpcUrl,
+        chainId,
+        explorer: customChainForm.explorer.trim(),
+        decimals,
+        isEvm: true,
+        isCustom: true,
+      });
+      setShowAddChain(false);
+      setCustomChainForm({ name: '', symbol: '', rpcUrl: '', chainId: '', explorer: '', decimals: '18' });
+    } catch (e) {
+      setChainAddError(e instanceof Error ? e.message : 'Failed to verify or add custom network');
+    } finally {
+      setAddingChain(false);
     }
   };
 
@@ -814,16 +1180,22 @@ export function WalletDashboard() {
 
         {lastTxBanner && (
           <Alert
-            severity={lastTxBanner.result.status === 'failed' ? 'error' : 'success'}
+            severity={
+              lastTxBanner.result.status === 'failed'
+                ? 'error'
+                : lastTxBanner.result.status === 'pending'
+                  ? 'warning'
+                  : 'success'
+            }
             onClose={() => setLastTxBanner(null)}
             sx={{ mb: 2, borderRadius: '12px' }}
             action={
-              lastTxBanner.explorerUrl ? (
+              safeExplorerTxUrl(lastTxBanner.explorerUrl, lastTxBanner.result.hash) ? (
                 <Button
                   color="inherit"
                   size="small"
                   endIcon={<OpenInNew sx={{ fontSize: 14 }} />}
-                  href={`${lastTxBanner.explorerUrl}/tx/${lastTxBanner.result.hash}`}
+                  href={safeExplorerTxUrl(lastTxBanner.explorerUrl, lastTxBanner.result.hash) || ''}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -845,6 +1217,13 @@ export function WalletDashboard() {
                 Fee note: {lastTxBanner.result.feeError}
               </Typography>
             )}
+          </Alert>
+        )}
+
+        {isDecoy && (
+          <Alert severity="error" sx={{ mb: 2, borderRadius: '12px' }}>
+            Decoy vault active (duress session). This vault is completely separate from your master vault — verify you
+            are in the intended vault before sending or receiving funds.
           </Alert>
         )}
 
@@ -1012,7 +1391,15 @@ export function WalletDashboard() {
           <MenuItem
             onClick={() => {
               setAnchorEl(null);
-              void createWallet();
+              void (async () => {
+                const created = await createWallet();
+                if (created) {
+                  setBackupAuthPin('');
+                  setBackupUnlocked(false);
+                  setBackupAuthError(null);
+                  setShowBackup(true);
+                }
+              })();
             }}
           >
             <ListItemIcon>
@@ -1111,9 +1498,11 @@ export function WalletDashboard() {
                     textShadow: '0 2px 18px rgba(120, 30, 0, 0.22)',
                   }}
                 >
-                  {priceFeedAvailable
-                    ? formatUSD(totalPortfolioValue, 1)
-                    : `${formatBalance(balances[selectedChain] || '0')} ${activeChain?.symbol}`}
+                  {incognitoMode
+                    ? '••••••'
+                    : priceFeedAvailable
+                      ? formatUSD(totalPortfolioValue, 1)
+                      : `${formatBalance(balances[selectedChain] || '0')} ${activeChain?.symbol}`}
                 </Typography>
               </Box>
               <Button
@@ -1150,7 +1539,11 @@ export function WalletDashboard() {
                   py: 0.45,
                 }}
               >
-                {portfolio24hChange !== null ? (
+                {incognitoMode ? (
+                  <Typography variant="caption" sx={{ color: '#fff', fontWeight: 700 }}>
+                    Incognito: values hidden
+                  </Typography>
+                ) : portfolio24hChange !== null ? (
                   <>
                     {portfolio24hChange >= 0 ? (
                       <TrendingUp sx={{ color: '#fff', fontSize: 16 }} />
@@ -1175,7 +1568,7 @@ export function WalletDashboard() {
             </Box>
 
             {/* Real holdings allocation bar */}
-            {totalPortfolioValue > 0 && (
+            {totalPortfolioValue > 0 && !incognitoMode && (
               <Box sx={{ mt: 2.25 }}>
                 <Box
                   sx={{
@@ -1279,6 +1672,7 @@ export function WalletDashboard() {
           <MenuItem
             onClick={() => {
               setChainAnchorEl(null);
+              setChainAddError(null);
               setShowAddChain(true);
             }}
           >
@@ -1306,6 +1700,8 @@ export function WalletDashboard() {
               disabled: !isEvm,
               action: () => {
                 setTxError(null);
+                setScanNotice(null);
+                setScanError(null);
                 setSendForm({ to: '', amount: '', tokenSymbol: activeChain?.symbol || 'ETH' });
                 setShowSend(true);
               },
@@ -1335,6 +1731,8 @@ export function WalletDashboard() {
               disabled: !isEvm,
               action: () => {
                 setTxError(null);
+                setStakeSnapshot(null);
+                setStakeForm({ validator: '', amount: '' });
                 setShowStake(true);
               },
             },
@@ -1484,10 +1882,10 @@ export function WalletDashboard() {
               />
               <Box sx={{ textAlign: 'right' }}>
                 <Typography variant="body2" sx={{ color: COLORS.text, fontWeight: 700 }}>
-                  {formatBalance(balances[selectedChain] || '0')} {activeChain?.symbol}
+                  {incognitoMode ? '••••' : formatBalance(balances[selectedChain] || '0')} {activeChain?.symbol}
                 </Typography>
                 <Typography variant="body2" sx={{ color: COLORS.muted, fontSize: '0.8rem' }}>
-                  {priceFeedAvailable
+                  {!incognitoMode && priceFeedAvailable
                     ? formatUSD(parseFloat(balances[selectedChain] || '0'), prices[activeChain?.symbol]?.usd || 0)
                     : '—'}
                 </Typography>
@@ -1530,10 +1928,10 @@ export function WalletDashboard() {
                   />
                   <Box sx={{ textAlign: 'right', mr: 1 }}>
                     <Typography variant="body2" sx={{ color: COLORS.text, fontWeight: 700 }}>
-                      {formatBalance(token.balance)} {token.symbol}
+                      {incognitoMode ? '••••' : formatBalance(token.balance)} {token.symbol}
                     </Typography>
                     <Typography variant="body2" sx={{ color: COLORS.muted, fontSize: '0.8rem' }}>
-                      {priceFeedAvailable ? formatUSD(parseFloat(token.balance), token.price) : '—'}
+                      {!incognitoMode && priceFeedAvailable ? formatUSD(parseFloat(token.balance), token.price) : '—'}
                     </Typography>
                   </Box>
                   <IconButton
@@ -1783,6 +2181,11 @@ export function WalletDashboard() {
         <DialogTitle sx={{ color: '#fff', fontWeight: 700 }}>Send Crypto Assets</DialogTitle>
         <DialogContent>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1.5 }}>
+            {scanNotice && (
+              <Alert severity="info" sx={{ borderRadius: '12px' }} onClose={() => setScanNotice(null)}>
+                {scanNotice}
+              </Alert>
+            )}
             <FormControl fullWidth>
               <InputLabel sx={{ color: '#8D9EC9' }}>Select Asset</InputLabel>
               <Select
@@ -1845,13 +2248,25 @@ export function WalletDashboard() {
               <Button
                 variant="outlined"
                 onClick={() => {
-                  const isNative = isNativeTokenAddress(selectedSendToken.address);
-                  const rawBal = isNative
-                    ? balances[selectedChain] || '0'
-                    : chainTokenBalances[selectedSendToken.symbol] || '0';
-                  const bal = parseFloat(rawBal) || 0;
-                  const maxAmount = isNative ? Math.max(0, bal - 0.001) : bal;
-                  setSendForm((prev) => ({ ...prev, amount: maxAmount > 0 ? String(maxAmount) : '0' }));
+                  const isNative = selectedSendToken
+                    ? isNativeTokenAddress(selectedSendToken.address)
+                    : true;
+                  const rawBal = selectedSendToken && !isNative
+                    ? chainTokenBalances[selectedSendToken.address.toLowerCase()] || '0'
+                    : balances[selectedChain] || '0';
+                  const decimals = selectedSendToken?.decimals ?? activeChain?.decimals ?? 18;
+                  try {
+                    const balWei = ethersUtils.parseUnits(rawBal || '0', decimals);
+                    let maxWei = balWei;
+                    if (isNative) {
+                      const gwei = currentGasInfo?.[gasSpeed] || currentGasInfo?.standard || '30';
+                      const gasReserve = ethersUtils.parseUnits(String(gwei), 'gwei').mul(21000).mul(130).div(100);
+                      maxWei = balWei.gt(gasReserve) ? balWei.sub(gasReserve) : ethersConstants.Zero;
+                    }
+                    setSendForm((prev) => ({ ...prev, amount: ethersUtils.formatUnits(maxWei, decimals) }));
+                  } catch {
+                    setTxError('Could not compute maximum spendable amount from current balance. Enter an amount manually.');
+                  }
                 }}
                 sx={{ borderRadius: '12px', color: '#B9CBFF', borderColor: 'rgba(143, 169, 255, 0.3)', height: 56 }}
               >
@@ -1894,10 +2309,10 @@ export function WalletDashboard() {
               </ToggleButtonGroup>
             </Box>
 
-            {sendFeeBreakdown.enabled && (
+            {selectedSendToken && sendFeeBreakdown.enabled && (
               <Alert severity="info" sx={{ borderRadius: '12px' }}>
                 Platform Service Fee ({sendFeeBreakdown.feePercent}): {sendFeeBreakdown.feeAmount}{' '}
-                {selectedSendToken.symbol} to {formatAddress(sendFeeBreakdown.recipient)}
+                {selectedSendToken.symbol} to {sendFeeBreakdown.recipient}
               </Alert>
             )}
 
@@ -1926,7 +2341,12 @@ export function WalletDashboard() {
       {/* Confirm Transaction Modal (ABI Decoder + Transparent Fee Summary) */}
       <Dialog
         open={showConfirmTx}
-        onClose={() => !sending && setShowConfirmTx(false)}
+        onClose={() => {
+          if (!sending) {
+            setShowConfirmTx(false);
+            setSendSnapshot(null);
+          }
+        }}
         maxWidth="sm"
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
@@ -1936,6 +2356,20 @@ export function WalletDashboard() {
           <Alert severity="warning" icon={<PriorityHigh />} sx={{ borderRadius: '12px', mb: 2.5 }}>
             Verify every detail below. Signed blockchain transactions cannot be reversed.
           </Alert>
+
+          {(sendSnapshot ? sendSnapshot.isLookalike : recipientIsLookalike) && (
+            <Alert severity="error" sx={{ borderRadius: '12px', mb: 2 }}>
+              Address Poisoning Warning: this recipient shares the same first 4 and last 4 characters as your own
+              wallet address. Verify the FULL address character-by-character before sending.
+            </Alert>
+          )}
+
+          {(sendSnapshot ? sendSnapshot.isContract : recipientIsContract) && (
+            <Alert severity="warning" sx={{ borderRadius: '12px', mb: 2 }}>
+              Recipient is a smart contract. Confirm that the contract can receive and withdraw this asset, otherwise
+              funds may become permanently stuck.
+            </Alert>
+          )}
 
           <Box
             sx={{
@@ -1950,10 +2384,12 @@ export function WalletDashboard() {
               Decoded Call / Action
             </Typography>
             <Typography sx={{ color: '#B9CBFF', fontFamily: 'monospace', fontWeight: 'bold', fontSize: '0.9rem' }}>
-              {decodedTx?.method}
+              {sendSnapshot?.decoded.method || decodedTx?.method}
             </Typography>
             <Divider sx={{ my: 1.5, borderColor: 'rgba(143, 169, 255, 0.12)' }} />
-            <Typography sx={{ color: '#fff', fontSize: '0.88rem' }}>{decodedTx?.explanation}</Typography>
+            <Typography sx={{ color: '#fff', fontSize: '0.88rem' }}>
+              {sendSnapshot?.decoded.explanation || decodedTx?.explanation}
+            </Typography>
           </Box>
 
           <Box sx={{ background: 'rgba(8, 17, 41, 0.34)', borderRadius: '12px', p: 2, mb: 1.5 }}>
@@ -1961,7 +2397,7 @@ export function WalletDashboard() {
               Destination Address
             </Typography>
             <Typography sx={{ color: '#fff', fontFamily: 'monospace', fontSize: '0.85rem', wordBreak: 'break-all' }}>
-              {sendForm.to}
+              {sendSnapshot?.recipient || sendForm.to.trim()}
             </Typography>
           </Box>
           <Box sx={{ background: 'rgba(8, 17, 41, 0.34)', borderRadius: '12px', p: 2, mb: 1.5 }}>
@@ -1969,28 +2405,46 @@ export function WalletDashboard() {
               Recipient Receives
             </Typography>
             <Typography sx={{ color: '#fff', fontSize: 18, fontWeight: 'bold' }}>
-              {sendForm.amount} {sendForm.tokenSymbol}
+              {sendSnapshot?.amount || sendForm.amount} {sendSnapshot?.tokenSymbol || sendForm.tokenSymbol}
+            </Typography>
+            <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block', mt: 0.5 }}>
+              Network: {sendSnapshot?.chainName || activeChain?.name} (Chain ID{' '}
+              {sendSnapshot?.chainId || activeChain?.chainId}) · Asset: {sendSnapshot?.tokenSymbol || selectedSendToken?.symbol || sendForm.tokenSymbol}
+              {sendSnapshot
+                ? sendSnapshot.isNative
+                  ? ' (native)'
+                  : ` contract ${sendSnapshot.tokenAddress}`
+                : selectedSendToken && !isNativeTokenAddress(selectedSendToken.address)
+                  ? ` contract ${selectedSendToken.address}`
+                  : ' (native)'}
             </Typography>
           </Box>
 
-          {sendFeeBreakdown.enabled && (
+          {(sendSnapshot ? sendSnapshot.feeBreakdown.enabled : sendFeeBreakdown.enabled) && (
             <Box sx={{ background: 'rgba(143, 169, 255, 0.12)', borderRadius: '12px', p: 2, mb: 1.5 }}>
-              <Typography variant="caption" sx={{ color: '#B9CBFF', display: 'block' }}>
-                Platform Fee ({sendFeeBreakdown.feePercent}) → {formatAddress(sendFeeBreakdown.recipient)}
-              </Typography>
-              <Typography sx={{ color: '#fff', fontWeight: 600 }}>
-                {sendFeeBreakdown.feeAmount} {sendForm.tokenSymbol} (Total: {sendFeeBreakdown.grossAmount}{' '}
-                {sendForm.tokenSymbol})
-              </Typography>
+              {(() => {
+                const fb = sendSnapshot?.feeBreakdown || sendFeeBreakdown;
+                const sym = sendSnapshot?.tokenSymbol || sendForm.tokenSymbol;
+                return (
+                  <>
+                    <Typography variant="caption" sx={{ color: '#B9CBFF', display: 'block', wordBreak: 'break-all' }}>
+                      Platform Fee ({fb.feePercent}) → {fb.recipient}
+                    </Typography>
+                    <Typography sx={{ color: '#fff', fontWeight: 600 }}>
+                      {fb.feeAmount} {sym} (Total: {fb.grossAmount} {sym})
+                    </Typography>
+                  </>
+                );
+              })()}
             </Box>
           )}
 
           <Box sx={{ background: 'rgba(8, 17, 41, 0.34)', borderRadius: '12px', p: 2 }}>
             <Typography variant="caption" sx={{ color: '#8D9EC9' }}>
-              Estimated Network Gas ({gasSpeed})
+              Estimated Network Gas ({sendSnapshot?.gasSpeed || gasSpeed})
             </Typography>
             <Typography sx={{ color: '#FFC65C', fontWeight: 600 }}>
-              ~{estimatedGas} {activeChain?.symbol}
+              ~{sendSnapshot?.estimatedGas || estimatedGas} {sendSnapshot?.chainSymbol || activeChain?.symbol}
             </Typography>
           </Box>
 
@@ -2001,7 +2455,14 @@ export function WalletDashboard() {
           )}
         </DialogContent>
         <DialogActions sx={{ p: 3 }}>
-          <Button onClick={() => setShowConfirmTx(false)} disabled={sending} sx={{ borderRadius: '12px', color: '#8D9EC9' }}>
+          <Button
+            onClick={() => {
+              setShowConfirmTx(false);
+              setSendSnapshot(null);
+            }}
+            disabled={sending}
+            sx={{ borderRadius: '12px', color: '#8D9EC9' }}
+          >
             Reject
           </Button>
           <Button
@@ -2038,33 +2499,43 @@ export function WalletDashboard() {
               border: '1px solid rgba(143, 169, 255, 0.24)',
             }}
           />
-          <Box
-            sx={{
-              display: 'flex',
-              width: 'fit-content',
-              mx: 'auto',
-              p: 2,
-              background: '#fff',
-              borderRadius: '24px',
-              mb: 2.5,
-              boxShadow: '0 18px 40px rgba(3, 8, 24, 0.35)',
-            }}
-          >
-            {receiveQrDataUrl ? (
-              <img src={receiveQrDataUrl} alt="Wallet Receive QR Code" width={200} height={200} />
-            ) : (
-              <CircularProgress />
-            )}
-          </Box>
-          <TextField
-            label={`Request Amount (${activeChain?.symbol}, optional)`}
-            type="number"
-            value={receiveAmount}
-            onChange={(e) => setReceiveAmount(e.target.value)}
-            fullWidth
-            inputProps={{ min: 0, step: 'any' }}
-            sx={{ mb: 2 }}
-          />
+          {!isEvm ? (
+            <Alert severity="error" sx={{ mb: 2.5, borderRadius: '12px', textAlign: 'left' }}>
+              Do NOT send {activeChain?.symbol} ({activeChain?.name}) to this address. HOLLO only generates EVM (0x)
+              addresses and {activeChain?.name} native deposits are not supported. Sending non-EVM funds to an EVM
+              address will permanently lose them. Switch to an EVM network (e.g. Ethereum, BNB Chain, Polygon) to receive.
+            </Alert>
+          ) : (
+            <>
+              <Box
+                sx={{
+                  display: 'flex',
+                  width: 'fit-content',
+                  mx: 'auto',
+                  p: 2,
+                  background: '#fff',
+                  borderRadius: '24px',
+                  mb: 2.5,
+                  boxShadow: '0 18px 40px rgba(3, 8, 24, 0.35)',
+                }}
+              >
+                {receiveQrDataUrl ? (
+                  <img src={receiveQrDataUrl} alt="Wallet Receive QR Code" width={200} height={200} />
+                ) : (
+                  <CircularProgress />
+                )}
+              </Box>
+              <TextField
+                label={`Request Amount (${activeChain?.symbol}, optional)`}
+                value={receiveAmount}
+                onChange={(e) => setReceiveAmount(e.target.value)}
+                error={!!receiveAmountError}
+                helperText={receiveAmountError || ' ' }
+                fullWidth
+                sx={{ mb: 2, '& input': { color: '#fff' }, '& label': { color: '#8D9EC9' } }}
+              />
+            </>
+          )}
           <Box
             sx={{
               display: 'flex',
@@ -2092,10 +2563,12 @@ export function WalletDashboard() {
               {copied ? <Check sx={{ color: '#5BE0A0' }} /> : <ContentCopy />}
             </IconButton>
           </Box>
-          <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block', mt: 1.5 }}>
-            Only send {activeChain?.symbol} and assets on {activeChain?.name} to this address. Deposits from other chains
-            may be lost.
-          </Typography>
+          {isEvm && (
+            <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block', mt: 1.5 }}>
+              Only send {activeChain?.symbol} and assets on {activeChain?.name} to this address. Deposits from other chains
+              may be lost.
+            </Typography>
+          )}
         </DialogContent>
         <DialogActions sx={{ p: 3 }}>
           <Button onClick={() => setShowReceive(false)} variant="contained" fullWidth sx={{ borderRadius: '16px' }}>
@@ -2131,7 +2604,7 @@ export function WalletDashboard() {
                     onChange={(e) => setSwapForm({ ...swapForm, fromToken: e.target.value })}
                     sx={{ borderRadius: '12px', color: '#fff', '& fieldset': { borderColor: 'rgba(143, 169, 255, 0.19)' } }}
                   >
-                    {tokens.map((t) => (
+                    {swapTokens.map((t) => (
                       <MenuItem key={t.symbol} value={t.symbol}>
                         {t.symbol} — {t.name}
                       </MenuItem>
@@ -2148,7 +2621,7 @@ export function WalletDashboard() {
                     onChange={(e) => setSwapForm({ ...swapForm, toToken: e.target.value })}
                     sx={{ borderRadius: '12px', color: '#fff', '& fieldset': { borderColor: 'rgba(143, 169, 255, 0.19)' } }}
                   >
-                    {tokens
+                    {swapTokens
                       .filter((t) => t.symbol !== swapForm.fromToken)
                       .map((t) => (
                         <MenuItem key={t.symbol} value={t.symbol}>
@@ -2203,8 +2676,15 @@ export function WalletDashboard() {
                   </Box>
                 )}
 
+                {swapAmountError && (
+                  <Alert severity="error" sx={{ borderRadius: '12px' }}>
+                    {swapAmountError}
+                  </Alert>
+                )}
+
                 {!loadingQuote &&
-                  !swapQuote &&
+                  !swapAmountError &&
+                  !activeSwapQuote &&
                   swapForm.fromToken &&
                   swapForm.toToken &&
                   parseFloat(swapForm.amount) > 0 && (
@@ -2214,7 +2694,7 @@ export function WalletDashboard() {
                     </Alert>
                   )}
 
-                {swapQuote && !loadingQuote && (
+                {activeSwapQuote && !loadingQuote && (
                   <Box
                     sx={{
                       background: 'rgba(8, 17, 41, 0.42)',
@@ -2231,7 +2711,7 @@ export function WalletDashboard() {
                         Estimated Output
                       </Typography>
                       <Typography variant="body2" sx={{ color: '#5BE0A0', fontWeight: 700 }}>
-                        {formatBalance(swapQuote.toAmount)} {swapQuote.toToken}
+                        {formatBalance(activeSwapQuote.toAmount)} {activeSwapQuote.toToken}
                       </Typography>
                     </Box>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -2239,7 +2719,7 @@ export function WalletDashboard() {
                         Minimum Received
                       </Typography>
                       <Typography variant="caption" sx={{ color: '#fff' }}>
-                        {formatBalance(swapQuote.minReceived)} {swapQuote.toToken}
+                        {formatBalance(activeSwapQuote.minReceived)} {activeSwapQuote.toToken}
                       </Typography>
                     </Box>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -2247,10 +2727,10 @@ export function WalletDashboard() {
                         Route
                       </Typography>
                       <Typography variant="caption" sx={{ color: '#B9CBFF' }}>
-                        {swapQuote.route.join(' → ')}
-                        {swapQuote.engine === 'v3'
-                          ? ` · Uniswap V3 (${(swapQuote.feeTier || 0) / 10000}%)`
-                          : swapQuote.engine === 'traderjoe'
+                        {activeSwapQuote.route.join(' → ')}
+                        {activeSwapQuote.engine === 'v3'
+                          ? ` · Uniswap V3 (${(activeSwapQuote.feeTier || 0) / 10000}%)`
+                          : activeSwapQuote.engine === 'traderjoe'
                             ? ' · Trader Joe'
                             : ' · Uniswap V2'}
                       </Typography>
@@ -2260,20 +2740,30 @@ export function WalletDashboard() {
                         Estimated Network Fee
                       </Typography>
                       <Typography variant="caption" sx={{ color: '#fff' }}>
-                        ~{swapQuote.estimatedGas} {activeChain?.symbol}
+                        {activeSwapQuote.estimatedGas !== null
+                          ? `~${activeSwapQuote.estimatedGas} ${activeChain?.symbol}`
+                          : 'Estimated from network gas at signing'}
                       </Typography>
                     </Box>
-                    {swapQuote.feeRecipient && (
-                      <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2 }}>
-                        <Typography variant="caption" sx={{ color: '#B9CBFF' }}>
-                          Platform Fee ({swapQuote.feePercent}) → {formatAddress(swapQuote.feeRecipient)}
+                    {activeSwapQuote.feeRecipient && (
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.3 }}>
+                        <Typography variant="caption" sx={{ color: '#B9CBFF', wordBreak: 'break-all' }}>
+                          Platform Fee ({activeSwapQuote.feePercent}) → {activeSwapQuote.feeRecipient}
                         </Typography>
                         <Typography variant="caption" sx={{ color: '#B9CBFF' }}>
-                          {swapQuote.feeAmount} {swapQuote.fromToken}
+                          {activeSwapQuote.feeAmount} {activeSwapQuote.fromToken}
                         </Typography>
                       </Box>
                     )}
                   </Box>
+                )}
+
+                {swapSupported && (
+                  <Alert severity="info" sx={{ borderRadius: '12px' }}>
+                    Confirm Swap executes the exact route and Minimum Received shown above (valid for 90 seconds).
+                    If the quote expires or market output falls below your confirmed minimum, the swap is rejected
+                    before token approval fees are spent. Quotes only apply to curated tokens.
+                  </Alert>
                 )}
               </>
             )}
@@ -2291,52 +2781,84 @@ export function WalletDashboard() {
           </Button>
           <Button
             onClick={async () => {
-              if (!activeWallet || !swapForm.amount) return;
+              if (swappingRef.current || !activeWallet || !swapForm.amount) return;
+              if (
+                !activeSwapQuote ||
+                !swapQuote ||
+                swapQuoteKey !== swapQuoteRequestKey ||
+                activeSwapQuote.fromToken !== swapForm.fromToken ||
+                activeSwapQuote.toToken !== swapForm.toToken ||
+                Date.now() - activeSwapQuote.createdAt > SWAP_QUOTE_TTL_MS ||
+                swapAmountError
+              ) {
+                setTxError('Swap quote is outdated (or expired after 90 seconds) or does not match the current form. Wait for a fresh quote.');
+                return;
+              }
+              const confirmedQuote = activeSwapQuote;
+              const fromAmount = confirmedQuote.fromAmount;
+              const fromToken = confirmedQuote.fromToken;
+              const toToken = confirmedQuote.toToken;
+              const chainKeySnapshot = selectedChain;
+              const chainExplorerSnapshot = activeChain.explorer;
+              swappingRef.current = true;
               setSwapping(true);
               setTxError(null);
               try {
                 const result = await executeSwap(
                   activeWallet.privateKey,
-                  swapForm.fromToken,
-                  swapForm.toToken,
-                  swapForm.amount,
-                  selectedChain,
+                  fromToken,
+                  toToken,
+                  fromAmount,
+                  chainKeySnapshot,
                   useTor,
-                  slippageBps
+                  slippageBps,
+                  confirmedQuote
                 );
 
                 saveLocalTransaction({
                   hash: result.hash,
                   from: activeWallet.address,
-                  to: result.routerAddress || SWAP_ROUTERS[selectedChain] || 'DEX Router',
-                  value: swapForm.amount,
-                  symbol: `${swapForm.fromToken} -> ${swapForm.toToken}`,
+                  to: result.routerAddress || SWAP_ROUTERS[chainKeySnapshot] || 'DEX Router',
+                  value: fromAmount,
+                  symbol: `${fromToken} -> ${toToken}`,
                   timestamp: Date.now(),
                   status: result.status,
-                  chain: selectedChain,
+                  chain: chainKeySnapshot,
                   feeHash: result.feeHash,
                   feeAmount: result.feeAmount,
                 });
 
+                const swapLabel = `${fromAmount} ${fromToken} -> ${toToken}`;
                 setLastTxBanner({
-                  title: `Swapped ${swapForm.amount} ${swapForm.fromToken} -> ${swapForm.toToken}`,
+                  title:
+                    result.status === 'failed'
+                      ? `Swap failed: ${swapLabel}`
+                      : result.status === 'pending'
+                        ? `Swap submitted (pending confirmation): ${swapLabel}`
+                        : `Swapped ${swapLabel}`,
                   result,
-                  explorerUrl: activeChain.explorer,
+                  explorerUrl: chainExplorerSnapshot,
                 });
                 setShowSwap(false);
+                setSwapQuote(null);
+                setSwapQuoteKey(null);
                 setSwapForm({ fromToken: '', toToken: '', amount: '' });
                 await refreshBalances();
               } catch (e) {
                 setTxError(e instanceof Error ? e.message : 'Swap execution failed');
               } finally {
                 setSwapping(false);
+                swappingRef.current = false;
               }
             }}
             disabled={
               !swapSupported ||
               swapping ||
               loadingQuote ||
-              !swapQuote ||
+              !activeSwapQuote ||
+              !swapQuoteKey ||
+              swapQuoteKey !== swapQuoteRequestKey ||
+              !!swapAmountError ||
               !swapForm.amount ||
               !swapForm.fromToken ||
               !swapForm.toToken
@@ -2352,7 +2874,12 @@ export function WalletDashboard() {
       {/* Staking Modal (Verified Lido stETH on Ethereum) */}
       <Dialog
         open={showStake}
-        onClose={() => !staking && setShowStake(false)}
+        onClose={() => {
+          if (!staking) {
+            setShowStake(false);
+            setStakeSnapshot(null);
+          }
+        }}
         maxWidth="sm"
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
@@ -2367,7 +2894,7 @@ export function WalletDashboard() {
               </Alert>
             ) : (
               <>
-                <FormControl fullWidth>
+                <FormControl fullWidth disabled={!!stakeSnapshot}>
                   <InputLabel sx={{ color: '#8D9EC9' }}>Staking Protocol</InputLabel>
                   <Select
                     value={stakeForm.validator}
@@ -2378,24 +2905,48 @@ export function WalletDashboard() {
                   >
                     {stakeOptions.map((opt) => (
                       <MenuItem key={opt.validator} value={opt.validator}>
-                        {opt.protocol} — ~{opt.apy}% APY (Min {opt.minStake})
+                        {opt.protocol} — Variable protocol rewards ({opt.minStake === 'None' ? 'no minimum' : `Min ${opt.minStake}`})
                       </MenuItem>
                     ))}
                   </Select>
                 </FormControl>
                 <TextField
                   label="Stake Amount (ETH)"
-                  type="number"
                   value={stakeForm.amount}
-                  onChange={(e) => setStakeForm({ ...stakeForm, amount: e.target.value })}
+                  disabled={!!stakeSnapshot}
+                  onChange={(e) => {
+                    setStakeForm({ ...stakeForm, amount: e.target.value });
+                    setStakeSnapshot(null);
+                    setTxError(null);
+                  }}
                   fullWidth
-                  inputProps={{ min: 0, step: 'any' }}
                   sx={{
                     '& .MuiOutlinedInput-root': { borderRadius: '12px' },
                     '& .MuiInputBase-input': { color: '#fff' },
                     '& .MuiInputLabel-root': { color: '#8D9EC9' },
                   }}
                 />
+                <Alert severity="warning" sx={{ borderRadius: '12px' }}>
+                  Staking rewards are variable and set by the Lido protocol — they are not a guaranteed APY. You receive
+                  stETH, which carries Lido smart-contract, oracle, validator slashing, and secondary-market peg risks.
+                </Alert>
+                {stakeSnapshot && (
+                  <Box sx={{ background: 'rgba(8, 17, 41, 0.42)', borderRadius: '12px', p: 2 }}>
+                    <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block' }}>
+                      Confirm Staking Details
+                    </Typography>
+                    <Typography sx={{ color: '#fff', fontWeight: 700, mt: 0.5 }}>
+                      {stakeSnapshot.amount} ETH → {stakeSnapshot.validator} stETH
+                    </Typography>
+                    <Typography variant="caption" sx={{ color: '#B9CBFF', display: 'block', wordBreak: 'break-all', mt: 0.5 }}>
+                      Network: {stakeSnapshot.chainName} (Chain ID {stakeSnapshot.chainId})
+                      <br />
+                      Lido Contract: {stakeSnapshot.contractAddress}
+                      <br />
+                      From Wallet: {stakeSnapshot.walletAddress}
+                    </Typography>
+                  </Box>
+                )}
               </>
             )}
             {txError && (
@@ -2406,54 +2957,113 @@ export function WalletDashboard() {
           </Box>
         </DialogContent>
         <DialogActions sx={{ p: 3 }}>
-          <Button onClick={() => setShowStake(false)} disabled={staking} sx={{ borderRadius: '12px', color: '#8D9EC9' }}>
+          <Button
+            onClick={() => {
+              setShowStake(false);
+              setStakeSnapshot(null);
+            }}
+            disabled={staking}
+            sx={{ borderRadius: '12px', color: '#8D9EC9' }}
+          >
             Cancel
           </Button>
-          <Button
-            onClick={async () => {
-              if (!activeWallet || !stakeForm.amount) return;
-              setStaking(true);
-              setTxError(null);
-              try {
-                const result = await stakeTokens(
-                  activeWallet.privateKey,
-                  stakeForm.validator,
-                  stakeForm.amount,
-                  selectedChain,
-                  useTor
-                );
-
-                saveLocalTransaction({
-                  hash: result.hash,
-                  from: activeWallet.address,
-                  to: stakeOptions[0]?.contractAddress || 'Lido stETH',
-                  value: stakeForm.amount,
-                  symbol: activeChain.symbol,
-                  timestamp: Date.now(),
-                  status: result.status,
-                  chain: selectedChain,
+          {!stakeSnapshot ? (
+            <Button
+              onClick={() => {
+                if (!activeWallet) return;
+                const stakeAmountError = getAmountValidationError(stakeForm.amount, 18);
+                if (stakeAmountError) {
+                  setTxError(stakeAmountError);
+                  return;
+                }
+                if (selectedChain !== 'ethereum') {
+                  setTxError('Lido staking is only supported on Ethereum mainnet (Chain ID 1).');
+                  return;
+                }
+                const option = stakeOptions.find((o) => o.validator === stakeForm.validator) || stakeOptions[0];
+                if (!option) return;
+                setTxError(null);
+                setStakeSnapshot({
+                  walletAddress: activeWallet.address,
+                  validator: option.validator,
+                  amount: stakeForm.amount.trim(),
+                  contractAddress: option.contractAddress,
+                  chainKey: selectedChain,
+                  chainName: activeChain.name,
+                  chainId: activeChain.chainId,
                 });
+              }}
+              disabled={stakeOptions.length === 0 || staking || !stakeForm.amount || !stakeForm.validator}
+              variant="contained"
+              sx={{ borderRadius: '12px', background: 'linear-gradient(135deg, #5BE0A0, #35B97E)', px: 4 }}
+            >
+              Review Stake
+            </Button>
+          ) : (
+            <Button
+              onClick={async () => {
+                if (stakingRef.current || !activeWallet || !stakeSnapshot) return;
+                if (
+                  activeWallet.address.toLowerCase() !== stakeSnapshot.walletAddress.toLowerCase() ||
+                  selectedChain !== stakeSnapshot.chainKey
+                ) {
+                  setStakeSnapshot(null);
+                  setTxError('Wallet or network changed since review. Review the stake again.');
+                  return;
+                }
+                const snap = stakeSnapshot;
+                stakingRef.current = true;
+                setStaking(true);
+                setTxError(null);
+                try {
+                  const result = await stakeTokens(
+                    activeWallet.privateKey,
+                    snap.validator,
+                    snap.amount,
+                    snap.chainKey,
+                    useTor
+                  );
 
-                setLastTxBanner({
-                  title: `Staked ${stakeForm.amount} ETH with ${stakeForm.validator}`,
-                  result,
-                  explorerUrl: activeChain.explorer,
-                });
-                setShowStake(false);
-                setStakeForm({ validator: stakeOptions[0]?.validator || '', amount: '' });
-                await refreshBalances();
-              } catch (e) {
-                setTxError(e instanceof Error ? e.message : 'Staking failed');
-              } finally {
-                setStaking(false);
-              }
-            }}
-            disabled={stakeOptions.length === 0 || staking || !stakeForm.amount || !stakeForm.validator}
-            variant="contained"
-            sx={{ borderRadius: '12px', background: 'linear-gradient(135deg, #5BE0A0, #35B97E)', px: 4 }}
-          >
-            {staking ? 'Submitting...' : 'Stake ETH'}
-          </Button>
+                  saveLocalTransaction({
+                    hash: result.hash,
+                    from: snap.walletAddress,
+                    to: snap.contractAddress || 'Lido stETH',
+                    value: snap.amount,
+                    symbol: 'ETH',
+                    timestamp: Date.now(),
+                    status: result.status,
+                    chain: snap.chainKey,
+                  });
+
+                  const stakeLabel = `${snap.amount} ETH with ${snap.validator}`;
+                  setLastTxBanner({
+                    title:
+                      result.status === 'failed'
+                        ? `Staking failed: ${stakeLabel}`
+                        : result.status === 'pending'
+                          ? `Stake submitted (pending confirmation): ${stakeLabel}`
+                          : `Staked ${stakeLabel}`,
+                    result,
+                    explorerUrl: activeChain.explorer,
+                  });
+                  setShowStake(false);
+                  setStakeSnapshot(null);
+                  setStakeForm({ validator: stakeOptions[0]?.validator || '', amount: '' });
+                  await refreshBalances();
+                } catch (e) {
+                  setTxError(e instanceof Error ? e.message : 'Staking failed');
+                } finally {
+                  setStaking(false);
+                  stakingRef.current = false;
+                }
+              }}
+              disabled={staking}
+              variant="contained"
+              sx={{ borderRadius: '12px', background: 'linear-gradient(135deg, #5BE0A0, #35B97E)', px: 4 }}
+            >
+              {staking ? 'Submitting...' : 'Confirm & Stake ETH'}
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
 
@@ -2531,11 +3141,21 @@ export function WalletDashboard() {
                 setTokenImportError('Symbol and name are required');
                 return;
               }
+              const decimalsValue = Number(customTokenForm.decimals);
+              if (
+                !/^\d+$/.test(customTokenForm.decimals.trim()) ||
+                !Number.isInteger(decimalsValue) ||
+                decimalsValue < 0 ||
+                decimalsValue > 36
+              ) {
+                setTokenImportError('Decimals must be an integer between 0 and 36');
+                return;
+              }
               try {
                 await importCustomToken(
                   customTokenForm.address.trim(),
                   customTokenForm.symbol.trim().toUpperCase(),
-                  parseInt(customTokenForm.decimals, 10) || 18,
+                  decimalsValue,
                   customTokenForm.name.trim()
                 );
                 setShowImportToken(false);
@@ -2603,6 +3223,8 @@ export function WalletDashboard() {
               onClick={() => {
                 setShowSettings(false);
                 setBip85Error(null);
+                setBip85ChildSeed('');
+                setBip85Pin('');
                 setShowBIP85(true);
               }}
               sx={{ borderRadius: '12px', cursor: 'pointer', mb: 1, '&:hover': { background: 'rgba(143, 169, 255, 0.11)' } }}
@@ -2620,6 +3242,11 @@ export function WalletDashboard() {
             <ListItem
               onClick={() => {
                 setShowSettings(false);
+                setSssPin('');
+                setSssSplitError(null);
+                setSssReconstructError(null);
+                setSssShares([]);
+                setReconstructedSeed('');
                 setShowSSS(true);
               }}
               sx={{ borderRadius: '12px', cursor: 'pointer', mb: 1, '&:hover': { background: 'rgba(143, 169, 255, 0.11)' } }}
@@ -2646,8 +3273,8 @@ export function WalletDashboard() {
                 <KeyIcon sx={{ color: '#FF8A3D' }} />
               </ListItemIcon>
               <ListItemText
-                primary="Change Master PIN"
-                secondary="Re-encrypt vault with a new 4-6 digit PIN"
+                primary={isDecoy ? 'Change Decoy PIN' : 'Change Master PIN'}
+                secondary="Re-encrypt vault with a new 6-digit PIN"
                 primaryTypographyProps={{ color: '#fff' }}
                 secondaryTypographyProps={{ color: '#8D9EC9' }}
               />
@@ -2668,7 +3295,7 @@ export function WalletDashboard() {
               <MenuItem value={5}>5 minutes</MenuItem>
               <MenuItem value={15}>15 minutes</MenuItem>
               <MenuItem value={30}>30 minutes</MenuItem>
-              <MenuItem value={0}>Disabled (manual lock)</MenuItem>
+              <MenuItem value={60}>60 minutes</MenuItem>
             </Select>
           </FormControl>
 
@@ -2702,6 +3329,8 @@ export function WalletDashboard() {
         onClose={() => {
           setShowManageWallets(false);
           setRenameTargetId(null);
+          setDeleteTarget(null);
+          setManageError(null);
         }}
         maxWidth="sm"
         fullWidth
@@ -2709,6 +3338,11 @@ export function WalletDashboard() {
       >
         <DialogTitle sx={{ color: '#fff', fontWeight: 700 }}>Manage Wallets</DialogTitle>
         <DialogContent>
+          {manageError && (
+            <Alert severity="error" sx={{ mb: 2, borderRadius: '12px' }}>
+              {manageError}
+            </Alert>
+          )}
           <List>
             {wallets.map((w) => (
               <ListItem
@@ -2735,8 +3369,13 @@ export function WalletDashboard() {
                       size="small"
                       variant="contained"
                       onClick={async () => {
-                        await renameWallet(w.id, renameValue);
-                        setRenameTargetId(null);
+                        setManageError(null);
+                        try {
+                          await renameWallet(w.id, renameValue);
+                          setRenameTargetId(null);
+                        } catch (e) {
+                          setManageError(e instanceof Error ? e.message : 'Failed to rename wallet');
+                        }
                       }}
                     >
                       Save
@@ -2766,7 +3405,10 @@ export function WalletDashboard() {
                         size="small"
                         aria-label={`Delete ${w.name}`}
                         disabled={wallets.length <= 1}
-                        onClick={() => void removeWallet(w.id)}
+                        onClick={() => {
+                          setManageError(null);
+                          setDeleteTarget(w);
+                        }}
                         sx={{ color: '#FF7D88', '&.Mui-disabled': { opacity: 0.3 } }}
                       >
                         <DeleteOutline fontSize="small" />
@@ -2781,6 +3423,47 @@ export function WalletDashboard() {
         <DialogActions sx={{ p: 3 }}>
           <Button onClick={() => setShowManageWallets(false)} variant="contained" fullWidth sx={{ borderRadius: '14px' }}>
             Close
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Delete Wallet Confirmation Dialog */}
+      <Dialog
+        open={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        maxWidth="xs"
+        fullWidth
+        PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
+      >
+        <DialogTitle sx={{ color: '#FF7D88', fontWeight: 700 }}>Delete Wallet?</DialogTitle>
+        <DialogContent>
+          <Alert severity="warning" sx={{ borderRadius: '12px', mb: 2 }}>
+            This removes <strong>{deleteTarget?.name}</strong> ({deleteTarget?.address}) from this browser&apos;s
+            encrypted vault. If you have not backed up its recovery phrase or private key, any funds in this wallet
+            will be lost forever.
+          </Alert>
+        </DialogContent>
+        <DialogActions sx={{ p: 2.5 }}>
+          <Button onClick={() => setDeleteTarget(null)} sx={{ color: '#8D9EC9' }}>
+            Cancel
+          </Button>
+          <Button
+            color="error"
+            variant="contained"
+            onClick={async () => {
+              if (!deleteTarget) return;
+              setManageError(null);
+              try {
+                await removeWallet(deleteTarget.id);
+                setDeleteTarget(null);
+              } catch (e) {
+                setManageError(e instanceof Error ? e.message : 'Failed to delete wallet');
+                setDeleteTarget(null);
+              }
+            }}
+            sx={{ borderRadius: '12px' }}
+          >
+            Delete Wallet
           </Button>
         </DialogActions>
       </Dialog>
@@ -2883,7 +3566,9 @@ export function WalletDashboard() {
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
       >
-        <DialogTitle sx={{ color: '#fff', fontWeight: 700 }}>Change Master PIN</DialogTitle>
+        <DialogTitle sx={{ color: '#fff', fontWeight: 700 }}>
+          {isDecoy ? 'Change Decoy PIN' : 'Change Master PIN'}
+        </DialogTitle>
         <DialogContent>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
             <TextField
@@ -2900,7 +3585,7 @@ export function WalletDashboard() {
             />
             <TextField
               type="password"
-              label="New PIN (4-6 digits)"
+              label="New PIN (6 digits)"
               value={pinChangeForm.newPin}
               onChange={(e) => setPinChangeForm({ ...pinChangeForm, newPin: e.target.value.replace(/\D/g, '') })}
               inputProps={{ maxLength: 6 }}
@@ -2934,20 +3619,28 @@ export function WalletDashboard() {
           <Button
             variant="contained"
             onClick={async () => {
-              if (pinChangeForm.newPin.length < 4) {
-                setPinChangeStatus({ ok: false, msg: 'New PIN must be 4-6 digits' });
+              if (!/^\d{6}$/.test(pinChangeForm.newPin)) {
+                setPinChangeStatus({ ok: false, msg: 'New PIN must be exactly 6 digits' });
                 return;
               }
               if (pinChangeForm.newPin !== pinChangeForm.confirmPin) {
                 setPinChangeStatus({ ok: false, msg: 'New PINs do not match' });
                 return;
               }
-              const ok = await changePin(pinChangeForm.currentPin, pinChangeForm.newPin);
-              if (ok) {
-                setPinChangeStatus({ ok: true, msg: 'Master PIN updated and vault re-encrypted.' });
+              try {
+                await changePin(pinChangeForm.currentPin, pinChangeForm.newPin);
+                setPinChangeStatus({
+                  ok: true,
+                  msg: isDecoy
+                    ? 'Decoy PIN updated and decoy vault re-encrypted.'
+                    : 'Master PIN updated and master vault re-encrypted.',
+                });
                 setPinChangeForm({ currentPin: '', newPin: '', confirmPin: '' });
-              } else {
-                setPinChangeStatus({ ok: false, msg: 'Current PIN is incorrect.' });
+              } catch (e) {
+                setPinChangeStatus({
+                  ok: false,
+                  msg: e instanceof Error ? e.message : 'Failed to update PIN.',
+                });
               }
             }}
             sx={{ borderRadius: '12px' }}
@@ -2960,7 +3653,12 @@ export function WalletDashboard() {
       {/* BIP-85 Seed Generator Modal */}
       <Dialog
         open={showBIP85}
-        onClose={() => setShowBIP85(false)}
+        onClose={() => {
+          setShowBIP85(false);
+          setBip85Pin('');
+          setBip85ChildSeed('');
+          setBip85Error(null);
+        }}
         maxWidth="sm"
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
@@ -2999,6 +3697,20 @@ export function WalletDashboard() {
                 </Select>
               </FormControl>
             </Box>
+            <TextField
+              label={`Current ${isDecoy ? 'Decoy' : 'Wallet'} PIN`}
+              type="password"
+              value={bip85Pin}
+              onChange={(e) => setBip85Pin(e.target.value)}
+              fullWidth
+              autoComplete="off"
+              placeholder="Required to derive a child seed"
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
             {bip85Error && <Alert severity="error">{bip85Error}</Alert>}
             {bip85ChildSeed && (
               <Box
@@ -3023,6 +3735,7 @@ export function WalletDashboard() {
           <Button
             onClick={() => {
               setShowBIP85(false);
+              setBip85Pin('');
               setBip85ChildSeed('');
               setBip85Error(null);
             }}
@@ -3043,7 +3756,15 @@ export function WalletDashboard() {
       {/* SSS Split & Reconstruct Modal */}
       <Dialog
         open={showSSS}
-        onClose={() => setShowSSS(false)}
+        onClose={() => {
+          setShowSSS(false);
+          setSssShares([]);
+          setSssPin('');
+          setSssInputShares(['', '']);
+          setReconstructedSeed('');
+          setSssSplitError(null);
+          setSssReconstructError(null);
+        }}
         maxWidth="sm"
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
@@ -3051,13 +3772,40 @@ export function WalletDashboard() {
         <DialogTitle sx={{ color: '#fff', fontWeight: 700 }}>Shamir&apos;s Secret Sharing (SSS)</DialogTitle>
         <DialogContent>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, pt: 1.5 }}>
+            <Alert severity="info" sx={{ borderRadius: '12px' }}>
+              HOLLO shares use a custom hex format over GF(256) (unauthenticated, not SLIP-39). They are incompatible
+              with hardware wallets and other SLIP-39 tools. Always verify reconstruction before relying on shares for
+              recovery, and store each share separately.
+            </Alert>
             <Box>
               <Typography variant="caption" sx={{ color: '#8D9EC9', fontWeight: 'bold' }}>
                 1. Split Active Mnemonic into 3 Shares (Threshold: 2-of-3)
               </Typography>
+              {activeWallet?.mnemonic && (
+                <TextField
+                  label={`Current ${isDecoy ? 'Decoy' : 'Wallet'} PIN`}
+                  type="password"
+                  value={sssPin}
+                  onChange={(e) => setSssPin(e.target.value)}
+                  fullWidth
+                  size="small"
+                  autoComplete="off"
+                  sx={{
+                    mt: 1,
+                    '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                    '& .MuiInputBase-input': { color: '#fff' },
+                    '& .MuiInputLabel-root': { color: '#8D9EC9' },
+                  }}
+                />
+              )}
+              {sssSplitError && (
+                <Alert severity="error" sx={{ mt: 1.5, borderRadius: '12px' }}>
+                  {sssSplitError}
+                </Alert>
+              )}
               <Button
-                onClick={handleSSSSplit}
-                disabled={!activeWallet?.mnemonic}
+                onClick={() => void handleSSSSplit()}
+                disabled={!activeWallet?.mnemonic || !sssPin}
                 fullWidth
                 variant="outlined"
                 sx={{ mt: 1, borderRadius: '12px', textTransform: 'none', color: '#fff', borderColor: 'rgba(143, 169, 255, 0.19)' }}
@@ -3146,6 +3894,11 @@ export function WalletDashboard() {
               >
                 Reconstruct Seed
               </Button>
+              {sssReconstructError && (
+                <Alert severity="error" sx={{ mb: 1.5, borderRadius: '12px' }}>
+                  {sssReconstructError}
+                </Alert>
+              )}
               {reconstructedSeed && (
                 <Box
                   sx={{
@@ -3172,8 +3925,11 @@ export function WalletDashboard() {
             onClick={() => {
               setShowSSS(false);
               setSssShares([]);
+              setSssPin('');
               setSssInputShares(['', '']);
               setReconstructedSeed('');
+              setSssSplitError(null);
+              setSssReconstructError(null);
             }}
             sx={{ color: '#8D9EC9' }}
           >
@@ -3356,10 +4112,10 @@ export function WalletDashboard() {
                           <Typography variant="caption" sx={{ fontFamily: 'monospace', color: '#8D9EC9' }}>
                             To: {formatAddress(tx.to)}
                           </Typography>
-                          {activeChain?.explorer && (
+                          {activeChain?.explorer && safeExplorerTxUrl(activeChain.explorer, tx.hash) && (
                             <Typography
                               component="a"
-                              href={`${activeChain.explorer}/tx/${tx.hash}`}
+                              href={safeExplorerTxUrl(activeChain.explorer, tx.hash) || ''}
                               target="_blank"
                               rel="noopener noreferrer"
                               variant="caption"
@@ -3407,7 +4163,12 @@ export function WalletDashboard() {
       {/* Add Custom EVM Network */}
       <Dialog
         open={showAddChain}
-        onClose={() => setShowAddChain(false)}
+        onClose={() => {
+          if (!addingChain) {
+            setShowAddChain(false);
+            setChainAddError(null);
+          }
+        }}
         maxWidth="sm"
         fullWidth
         PaperProps={{ sx: { ...dialogPaperSx, maxHeight: '92vh' } }}
@@ -3461,7 +4222,7 @@ export function WalletDashboard() {
               }}
             />
             <TextField
-              label="Block Explorer URL (Optional)"
+              label="Block Explorer URL (Optional, https:// only)"
               value={customChainForm.explorer}
               onChange={(e) => setCustomChainForm({ ...customChainForm, explorer: e.target.value })}
               fullWidth
@@ -3471,33 +4232,47 @@ export function WalletDashboard() {
                 '& .MuiInputLabel-root': { color: '#8D9EC9' },
               }}
             />
+            <TextField
+              label="Currency Decimals (0-36)"
+              type="number"
+              value={customChainForm.decimals}
+              onChange={(e) => setCustomChainForm({ ...customChainForm, decimals: e.target.value })}
+              fullWidth
+              sx={{
+                '& .MuiOutlinedInput-root': { borderRadius: '12px' },
+                '& .MuiInputBase-input': { color: '#fff' },
+                '& .MuiInputLabel-root': { color: '#8D9EC9' },
+              }}
+            />
+            <Alert severity="info" sx={{ borderRadius: '12px' }}>
+              The RPC endpoint is contacted live and its reported Chain ID must exactly match the Chain ID you enter.
+              Only HTTPS RPC endpoints are accepted.
+            </Alert>
+            {chainAddError && (
+              <Alert severity="error" sx={{ borderRadius: '12px' }}>
+                {chainAddError}
+              </Alert>
+            )}
           </Box>
         </DialogContent>
         <DialogActions sx={{ p: 3 }}>
-          <Button onClick={() => setShowAddChain(false)} sx={{ borderRadius: '12px', color: '#8D9EC9' }}>
+          <Button
+            onClick={() => {
+              setShowAddChain(false);
+              setChainAddError(null);
+            }}
+            disabled={addingChain}
+            sx={{ borderRadius: '12px', color: '#8D9EC9' }}
+          >
             Cancel
           </Button>
           <Button
-            onClick={() => {
-              if (customChainForm.name && customChainForm.symbol && customChainForm.rpcUrl) {
-                addChain({
-                  name: customChainForm.name,
-                  symbol: customChainForm.symbol,
-                  rpcUrl: customChainForm.rpcUrl,
-                  chainId: parseInt(customChainForm.chainId, 10) || 1,
-                  explorer: customChainForm.explorer,
-                  decimals: parseInt(customChainForm.decimals, 10) || 18,
-                  isEvm: true,
-                  isCustom: true,
-                });
-                setShowAddChain(false);
-                setCustomChainForm({ name: '', symbol: '', rpcUrl: '', chainId: '', explorer: '', decimals: '18' });
-              }
-            }}
+            onClick={() => void handleAddCustomChain()}
+            disabled={addingChain || !customChainForm.name.trim() || !customChainForm.symbol.trim() || !customChainForm.rpcUrl.trim() || !customChainForm.chainId.trim()}
             variant="contained"
             sx={{ borderRadius: '12px', background: 'linear-gradient(135deg, #8FA9FF, #6E8DF3)', px: 4 }}
           >
-            Add Network
+            {addingChain ? 'Verifying RPC...' : 'Verify & Add Network'}
           </Button>
         </DialogActions>
       </Dialog>
@@ -3594,9 +4369,10 @@ export function WalletDashboard() {
                 }
                 label={
                   <Box sx={{ textAlign: 'left' }}>
-                    <Typography sx={{ color: '#fff', fontWeight: 600 }}>Volatile Incognito Session</Typography>
+                    <Typography sx={{ color: '#fff', fontWeight: 600 }}>Incognito Display Mode</Typography>
                     <Typography variant="caption" sx={{ color: '#8D9EC9', display: 'block' }}>
-                      Avoids writing new/imported wallets to persistent localStorage during this session.
+                      Masks portfolio value, token balances, and 24h change on screen for this session. Wallet changes
+                      are still encrypted and saved normally so funds are never lost on reload.
                     </Typography>
                   </Box>
                 }

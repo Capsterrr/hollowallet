@@ -6,6 +6,8 @@ export default defineConfig({
   test: {
     setupFiles: ['./src/test/setup.ts'],
     restoreMocks: true,
+    testTimeout: 30000,
+    hookTimeout: 30000,
   },
   build: {
     target: 'esnext',

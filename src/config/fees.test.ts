@@ -4,6 +4,7 @@ import {
   calculateFeeBreakdown,
   getFeeConfig,
   isValidFeeRecipientForChain,
+  parseBps,
 } from './fees';
 
 describe('Fee Collection Config & Math', () => {
@@ -63,5 +64,25 @@ describe('Fee Collection Config & Math', () => {
     expect(isValidFeeRecipientForChain('not-an-address', 'ethereum')).toBe(false);
     expect(isValidFeeRecipientForChain('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'bitcoin')).toBe(true);
     expect(isValidFeeRecipientForChain('TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL', 'tron')).toBe(true);
+    // Zero address must never receive fees (burning user funds).
+    expect(isValidFeeRecipientForChain('0x0000000000000000000000000000000000000000', 'ethereum')).toBe(false);
+  });
+
+  it('disables fee collection when fee recipient is the zero address', () => {
+    FEE_COLLECTION_ADDRESSES.evmDefault = '0x0000000000000000000000000000000000000000';
+    FEE_COLLECTION_ADDRESSES.perChain.ethereum = '';
+    const cfg = getFeeConfig('ethereum', 'swap');
+    expect(cfg.enabled).toBe(false);
+    expect(cfg.feeBps).toBe(0);
+  });
+
+  it('parses BPS strictly without partial-number coercion', () => {
+    expect(parseBps(undefined, 30)).toBe(30);
+    expect(parseBps('45', 30)).toBe(45);
+    expect(parseBps('30abc', 30)).toBe(0);
+    expect(parseBps('1e2', 30)).toBe(0);
+    expect(parseBps('-10', 30)).toBe(0);
+    expect(parseBps('0', 30)).toBe(0);
+    expect(parseBps('999999999999', 30)).toBeLessThanOrEqual(10000);
   });
 });

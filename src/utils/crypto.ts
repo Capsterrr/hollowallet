@@ -71,7 +71,7 @@ export const CHAINS: Record<string, ChainConfig> = {
     name: 'Ethereum',
     symbol: 'ETH',
     rpcUrl: 'https://ethereum-rpc.publicnode.com',
-    fallbackRpcUrls: ['https://1rpc.io/eth', 'https://eth.llamarpc.com'],
+    fallbackRpcUrls: ['https://1rpc.io/eth'],
     chainId: 1,
     explorer: 'https://etherscan.io',
     decimals: 18,
@@ -91,7 +91,7 @@ export const CHAINS: Record<string, ChainConfig> = {
     name: 'Polygon',
     symbol: 'POL',
     rpcUrl: 'https://polygon-bor-rpc.publicnode.com',
-    fallbackRpcUrls: ['https://1rpc.io/matic', 'https://polygon-rpc.com'],
+    fallbackRpcUrls: ['https://1rpc.io/matic'],
     chainId: 137,
     explorer: 'https://polygonscan.com',
     decimals: 18,
@@ -216,7 +216,7 @@ export const POPULAR_TOKENS: Record<string, Token[]> = {
   arbitrum: [
     { symbol: 'ETH', name: 'Ethereum', address: ethers.constants.AddressZero, decimals: 18 },
     { symbol: 'USDC', name: 'USD Coin', address: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', decimals: 6 },
-    { symbol: 'USDT', name: 'Tether USD', address: '0xFd086bC7CD5C481DCC9C85ebE478A1c0b69FCbb9', decimals: 6 },
+    { symbol: 'USDT', name: 'Tether USD', address: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', decimals: 6 },
     { symbol: 'ARB', name: 'Arbitrum', address: '0x912CE59144191C1204E64559FE8253a0e49E6548', decimals: 18 },
     { symbol: 'WETH', name: 'Wrapped Ether', address: '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1', decimals: 18 },
     { symbol: 'GMX', name: 'GMX', address: '0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a', decimals: 18 },
@@ -237,7 +237,7 @@ export const POPULAR_TOKENS: Record<string, Token[]> = {
   ],
   base: [
     { symbol: 'ETH', name: 'Ethereum', address: ethers.constants.AddressZero, decimals: 18 },
-    { symbol: 'USDC', name: 'USD Coin', address: '0x833589fCD6eDb6E08F4c7C32D4f71b54bdA02913', decimals: 6 },
+    { symbol: 'USDC', name: 'USD Coin', address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6 },
     { symbol: 'WETH', name: 'Wrapped Ether', address: '0x4200000000000000000000000000000000000006', decimals: 18 },
     { symbol: 'DEGEN', name: 'Degen', address: '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed', decimals: 18 },
   ],
@@ -254,13 +254,51 @@ export const ERC20_ABI = [
   'event Transfer(address indexed from, address indexed to, uint256 value)',
 ];
 
-export const LIDO_STETH_ADDRESS = '0xae7ab96520DE3a18e5e111B5EaAb095312D7fE84';
+export const LIDO_STETH_ADDRESS = '0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84';
 const LIDO_ABI = [
   'function submit(address _referral) external payable returns (uint256)',
 ];
 
 export function isNativeTokenAddress(address: string): boolean {
   return !address || address.toLowerCase() === ethers.constants.AddressZero.toLowerCase();
+}
+
+export function isZeroAddress(address: string): boolean {
+  return Boolean(address) && address.trim().toLowerCase() === ethers.constants.AddressZero.toLowerCase();
+}
+
+/**
+ * Parses a strictly positive decimal token amount into atomic units.
+ * Rejects exponent notation, malformed input, and precision beyond the token's decimals.
+ */
+export function parsePositiveAmount(amount: string, decimals: number): BigNumber {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) {
+    throw new Error('Invalid token decimals');
+  }
+  const trimmed = (amount || '').trim();
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
+    throw new Error('Enter a valid positive amount');
+  }
+  const normalized = trimmed.startsWith('.') ? `0${trimmed}` : trimmed;
+  const withoutTrailingDot = normalized.endsWith('.') ? normalized.slice(0, -1) : normalized;
+  const [, fraction = ''] = withoutTrailingDot.split('.');
+  if (fraction.length > decimals) {
+    throw new Error(`Amount supports at most ${decimals} decimal places`);
+  }
+  const value = ethers.utils.parseUnits(withoutTrailingDot, decimals);
+  if (value.lte(0)) {
+    throw new Error('Amount must be greater than zero');
+  }
+  return value;
+}
+
+export function getAmountValidationError(amount: string, decimals: number): string | null {
+  try {
+    parsePositiveAmount(amount, decimals);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Invalid amount';
+  }
 }
 
 export function isEvmChain(chainKey: string): boolean {
@@ -586,6 +624,23 @@ class TorJsonRpcProvider extends ethers.providers.StaticJsonRpcProvider {
   }
 }
 
+/**
+ * Verifies the endpoint's actual eth_chainId against the configured chain. StaticJsonRpcProvider
+ * otherwise trusts the configured chainId blindly, which could sign wrong-chain transactions.
+ */
+async function assertProviderChainId(
+  provider: ethers.providers.JsonRpcProvider,
+  expectedChainId: number
+): Promise<void> {
+  const raw = (await provider.send('eth_chainId', [])) as string | number;
+  const actual = typeof raw === 'string' ? parseInt(raw, 16) : Number(raw);
+  if (!Number.isSafeInteger(actual) || actual !== expectedChainId) {
+    throw new Error(
+      `RPC endpoint chain ID mismatch (expected ${expectedChainId}, endpoint reported ${String(raw)})`
+    );
+  }
+}
+
 export function getJsonRpcProvider(
   chainKey: string,
   useTor: boolean = false,
@@ -619,6 +674,7 @@ async function withEvmProviderFallback<T>(
   for (const rpcUrl of candidates) {
     try {
       const provider = getJsonRpcProvider(chainKey, useTor, rpcUrl);
+      await assertProviderChainId(provider, chain.chainId);
       return await fn(provider);
     } catch (err) {
       lastError = err;
@@ -658,6 +714,37 @@ export async function getTokenBalance(
       token.decimals() as Promise<number>,
     ]);
     return ethers.utils.formatUnits(balance, decimals);
+  });
+}
+
+/**
+ * Fetches authoritative ERC-20 metadata from the chain after confirming the target
+ * is a deployed contract. Used to prevent importing fake symbol/decimals metadata.
+ */
+export async function fetchTokenMetadata(
+  tokenAddress: string,
+  chainKey: string,
+  useTor: boolean = false
+): Promise<{ symbol: string; decimals: number }> {
+  if (!ethers.utils.isAddress(tokenAddress) || isNativeTokenAddress(tokenAddress)) {
+    throw new Error('Invalid ERC-20 contract address');
+  }
+  return withEvmProviderFallback(chainKey, useTor, async (provider) => {
+    const code = await provider.getCode(tokenAddress);
+    if (!code || code === '0x' || code === '0x0') {
+      throw new Error('Address has no contract bytecode on this network');
+    }
+    const token = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
+    const [rawDecimals, rawSymbol] = await Promise.all([
+      token.decimals() as Promise<number>,
+      token.symbol().catch(() => 'TOKEN') as Promise<string>,
+    ]);
+    const decimals = Number(rawDecimals);
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+      throw new Error('Contract returned unsupported decimals');
+    }
+    const symbol = String(rawSymbol || 'TOKEN').trim().slice(0, 24).toUpperCase();
+    return { symbol: symbol || 'TOKEN', decimals };
   });
 }
 
@@ -722,36 +809,49 @@ export async function estimateGas(
   tokenAddress?: string
 ): Promise<string> {
   const chain = getAllChains()[chainKey];
-  if (!chain || !chain.isEvm) return '0';
-
-  try {
-    return await withEvmProviderFallback(chainKey, useTor, async (provider) => {
-      const feeData = await provider.getFeeData();
-      const effectivePrice = feeData.maxFeePerGas || feeData.gasPrice || (await provider.getGasPrice());
-
-      let gasEstimate: BigNumber;
-      if (tokenAddress && !isNativeTokenAddress(tokenAddress)) {
-        const contract = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
-        const decimals = (await contract.decimals()) as number;
-        const value = ethers.utils.parseUnits(amount, decimals);
-        gasEstimate = await contract.estimateGas.transfer(to, value, { from });
-      } else {
-        const value = ethers.utils.parseUnits(amount, chain.decimals);
-        gasEstimate = await provider.estimateGas({ from, to, value });
-      }
-
-      const gasCost = gasEstimate.mul(effectivePrice);
-      return ethers.utils.formatUnits(gasCost, chain.decimals);
-    });
-  } catch {
-    return tokenAddress && !isNativeTokenAddress(tokenAddress) ? '0.0015' : '0.0005';
+  if (!chain || !chain.isEvm) {
+    throw new Error(`Gas estimation is not supported on ${chain?.name || chainKey}`);
   }
+
+  // Never fabricate a gas number on failure: a failed simulation must block signing.
+  return withEvmProviderFallback(chainKey, useTor, async (provider) => {
+    const feeData = await provider.getFeeData();
+    const effectivePrice = feeData.maxFeePerGas || feeData.gasPrice || (await provider.getGasPrice());
+
+    let gasEstimate: BigNumber;
+    if (tokenAddress && !isNativeTokenAddress(tokenAddress)) {
+      const contract = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
+      const decimals = (await contract.decimals()) as number;
+      const value = parsePositiveAmount(amount, Number(decimals));
+      gasEstimate = await contract.estimateGas.transfer(to, value, { from });
+    } else {
+      const value = parsePositiveAmount(amount, chain.decimals);
+      gasEstimate = await provider.estimateGas({ from, to, value });
+    }
+
+    const gasCost = gasEstimate.mul(effectivePrice);
+    return ethers.utils.formatUnits(gasCost, chain.decimals);
+  });
 }
 
 async function getHealthyProvider(chainKey: string, useTor: boolean): Promise<ethers.providers.JsonRpcProvider> {
   return withEvmProviderFallback(chainKey, useTor, async (provider) => {
     await provider.getBlockNumber();
     return provider;
+  });
+}
+
+/** Returns true when the address has deployed bytecode on the selected chain. */
+export async function isContractAddress(
+  address: string,
+  chainKey: string,
+  useTor: boolean = false
+): Promise<boolean> {
+  if (!ethers.utils.isAddress(address)) return false;
+  // Let RPC failures throw so callers never mistake an unchecked contract for an EOA.
+  return withEvmProviderFallback(chainKey, useTor, async (provider) => {
+    const code = await provider.getCode(address);
+    return Boolean(code && code !== '0x' && code !== '0x0');
   });
 }
 
@@ -767,13 +867,24 @@ export async function sendTransaction(
   if (!chain || !chain.isEvm) {
     throw new Error(`Sending transactions is not yet supported on ${chain?.name || chainKey}`);
   }
+  if (isZeroAddress(toAddress)) {
+    throw new Error('Recipient cannot be the zero address');
+  }
   if (!ethers.utils.isAddress(toAddress)) {
     throw new Error('Invalid recipient EVM address');
   }
 
+  const amountWei = parsePositiveAmount(amount, chain.decimals);
+  const normalizedAmount = ethers.utils.formatUnits(amountWei, chain.decimals);
   const provider = await getHealthyProvider(chainKey, useTor);
   const wallet = new ethers.Wallet(privateKey, provider);
-  const feeBreakdown: FeeBreakdown = calculateFeeBreakdown(amount, chain.decimals, chainKey, 'send', wallet.address);
+  const feeBreakdown: FeeBreakdown = calculateFeeBreakdown(
+    normalizedAmount,
+    chain.decimals,
+    chainKey,
+    'send',
+    wallet.address
+  );
 
   if (feeBreakdown.netWei.lte(0)) {
     throw new Error('Amount must be greater than zero');
@@ -781,10 +892,13 @@ export async function sendTransaction(
 
   const feeOverrides = await buildFeeOverrides(provider, gasSpeed);
   const effectiveGasPrice = feeOverrides.maxFeePerGas || feeOverrides.gasPrice || BigNumber.from(0);
-  const estimatedTransferGas = await provider
-    .estimateGas({ from: wallet.address, to: toAddress, value: feeBreakdown.netWei })
-    .catch(() => BigNumber.from(21000));
-  const gasBudget = estimatedTransferGas.mul(effectiveGasPrice).mul(feeBreakdown.enabled ? 2 : 1);
+  const estimatedTransferGas = await provider.estimateGas({
+    from: wallet.address,
+    to: toAddress,
+    value: feeBreakdown.netWei,
+  });
+  const gasLimit = estimatedTransferGas.mul(120).div(100);
+  const gasBudget = gasLimit.mul(effectiveGasPrice).mul(feeBreakdown.enabled ? 2 : 1);
   const balance = await provider.getBalance(wallet.address);
 
   if (balance.lt(feeBreakdown.grossWei.add(gasBudget))) {
@@ -795,6 +909,8 @@ export async function sendTransaction(
     to: toAddress,
     value: feeBreakdown.netWei,
     ...feeOverrides,
+    gasLimit,
+    chainId: chain.chainId,
   });
 
   if (!feeBreakdown.enabled || feeBreakdown.feeWei.lte(0)) {
@@ -812,6 +928,7 @@ export async function sendTransaction(
       to: feeBreakdown.recipient,
       value: feeBreakdown.feeWei,
       ...feeOverrides,
+      chainId: chain.chainId,
     });
     return {
       hash: tx.hash,
@@ -835,11 +952,18 @@ export async function sendTokenTransaction(
   amount: string,
   chainKey: string,
   gasSpeed: 'slow' | 'standard' | 'fast' = 'standard',
-  useTor: boolean = false
+  useTor: boolean = false,
+  expectedDecimals?: number
 ): Promise<TxExecutionResult> {
   const chain = getAllChains()[chainKey];
   if (!chain || !chain.isEvm) {
     throw new Error(`Token transfers are not yet supported on ${chain?.name || chainKey}`);
+  }
+  if (isZeroAddress(toAddress)) {
+    throw new Error('Recipient cannot be the zero address');
+  }
+  if (isZeroAddress(tokenAddress)) {
+    throw new Error('Invalid token contract address');
   }
   if (!ethers.utils.isAddress(tokenAddress) || !ethers.utils.isAddress(toAddress)) {
     throw new Error('Invalid token or recipient address');
@@ -855,7 +979,27 @@ export async function sendTokenTransaction(
     provider.getBalance(wallet.address),
   ]);
 
-  const feeBreakdown = calculateFeeBreakdown(amount, decimals, chainKey, 'send', wallet.address);
+  const tokenDecimals = Number(decimals);
+  const curatedToken = (POPULAR_TOKENS[chainKey] || []).find(
+    (t) => !isNativeTokenAddress(t.address) && t.address.toLowerCase() === tokenAddress.toLowerCase()
+  );
+  if (curatedToken && curatedToken.decimals !== tokenDecimals) {
+    throw new Error(
+      `Token decimals mismatch on network (expected ${curatedToken.decimals}, RPC reported ${tokenDecimals}). Transfer aborted.`
+    );
+  }
+  if (expectedDecimals !== undefined && expectedDecimals !== tokenDecimals) {
+    throw new Error('Token decimals do not match the reviewed value. Transfer aborted.');
+  }
+  const amountWei = parsePositiveAmount(amount, tokenDecimals);
+  const normalizedAmount = ethers.utils.formatUnits(amountWei, tokenDecimals);
+  const feeBreakdown = calculateFeeBreakdown(
+    normalizedAmount,
+    tokenDecimals,
+    chainKey,
+    'send',
+    wallet.address
+  );
   if (feeBreakdown.netWei.lte(0)) {
     throw new Error('Amount must be greater than zero');
   }
@@ -865,14 +1009,16 @@ export async function sendTokenTransaction(
 
   const feeOverrides = await buildFeeOverrides(provider, gasSpeed);
   const effectiveGasPrice = feeOverrides.maxFeePerGas || feeOverrides.gasPrice || BigNumber.from(0);
-  const estimatedGas = await token.estimateGas.transfer(toAddress, feeBreakdown.netWei).catch(() => BigNumber.from(65000));
-  const gasBudget = estimatedGas.mul(effectiveGasPrice).mul(feeBreakdown.enabled ? 2 : 1);
+  const estimatedGas = await token.estimateGas.transfer(toAddress, feeBreakdown.netWei);
+  const gasLimit = estimatedGas.mul(120).div(100);
+  const gasBudget = gasLimit.mul(effectiveGasPrice).mul(feeBreakdown.enabled ? 2 : 1);
+  const txOverrides = { ...feeOverrides, gasLimit, chainId: chain.chainId };
 
   if (nativeBalance.lt(gasBudget)) {
     throw new Error(`Insufficient ${chain.symbol} for gas fees`);
   }
 
-  const tx = (await token.transfer(toAddress, feeBreakdown.netWei, feeOverrides)) as ethers.ContractTransaction;
+  const tx = (await token.transfer(toAddress, feeBreakdown.netWei, txOverrides)) as ethers.ContractTransaction;
 
   if (!feeBreakdown.enabled || feeBreakdown.feeWei.lte(0)) {
     return { hash: tx.hash, status: 'pending' };
@@ -884,7 +1030,7 @@ export async function sendTokenTransaction(
   }
 
   try {
-    const feeTx = (await token.transfer(feeBreakdown.recipient, feeBreakdown.feeWei, feeOverrides)) as ethers.ContractTransaction;
+    const feeTx = (await token.transfer(feeBreakdown.recipient, feeBreakdown.feeWei, txOverrides)) as ethers.ContractTransaction;
     return {
       hash: tx.hash,
       status: 'confirmed',
@@ -1067,7 +1213,7 @@ export async function getTransactionHistory(
 }
 
 const COINGECKO_PRICE_URL =
-  'https://api.coingecko.com/api/v3/simple/price?ids=ethereum,binancecoin,polygon-ecosystem-token,matic-network,avalanche-2,uniswap,arbitrum,optimism,tether,usd-coin,dai,wrapped-bitcoin,chainlink,aave,maker,sushi,curve-dao-token,wbnb,venus,quickswap,weth,gmx,degen-base,bitcoin,solana,tron,monero&vs_currencies=usd&include_24hr_change=true';
+  'https://api.coingecko.com/api/v3/simple/price?ids=ethereum,binancecoin,polygon-ecosystem-token,matic-network,avalanche-2,uniswap,arbitrum,optimism,tether,usd-coin,dai,wrapped-bitcoin,chainlink,aave,maker,sushi,curve-dao-token,wbnb,venus,quickswap,weth,gmx,degen-base,trader-joe,bitcoin,solana,tron,monero&vs_currencies=usd&include_24hr_change=true';
 
 type CoinGeckoPriceResponse = Record<string, { usd?: number; usd_24h_change?: number }>;
 
@@ -1097,9 +1243,9 @@ export async function getTokenPrices(
       UNI: { usd: data.uniswap?.usd || 0, change24h: data.uniswap?.usd_24h_change || 0 },
       ARB: { usd: data.arbitrum?.usd || 0, change24h: data.arbitrum?.usd_24h_change || 0 },
       OP: { usd: data.optimism?.usd || 0, change24h: data.optimism?.usd_24h_change || 0 },
-      USDC: { usd: data['usd-coin']?.usd ?? 1, change24h: data['usd-coin']?.usd_24h_change || 0 },
-      USDT: { usd: data.tether?.usd ?? 1, change24h: data.tether?.usd_24h_change || 0 },
-      DAI: { usd: data.dai?.usd ?? 1, change24h: data.dai?.usd_24h_change || 0 },
+      USDC: { usd: data['usd-coin']?.usd ?? 0, change24h: data['usd-coin']?.usd_24h_change || 0 },
+      USDT: { usd: data.tether?.usd ?? 0, change24h: data.tether?.usd_24h_change || 0 },
+      DAI: { usd: data.dai?.usd ?? 0, change24h: data.dai?.usd_24h_change || 0 },
       WBTC: { usd: data['wrapped-bitcoin']?.usd || 0, change24h: data['wrapped-bitcoin']?.usd_24h_change || 0 },
       LINK: { usd: data.chainlink?.usd || 0, change24h: data.chainlink?.usd_24h_change || 0 },
       AAVE: { usd: data.aave?.usd || 0, change24h: data.aave?.usd_24h_change || 0 },
@@ -1151,13 +1297,17 @@ export function validateChainAddress(address: string, chainKey: string): boolean
 
 function parseAtomicWei(raw: string): BigNumber | null {
   const trimmed = raw.trim();
+  // Bound input length/exponent so a malicious QR code cannot force huge BigNumber allocations.
+  if (!trimmed || trimmed.length > 100) return null;
   try {
     if (/^[+-]?\d+(\.\d+)?[eE][+-]?\d+$/.test(trimmed)) {
       const [mantissa, expPart] = trimmed.toLowerCase().split('e');
       const exponent = parseInt(expPart, 10);
       const unsigned = mantissa.replace(/^[+-]/, '');
       const [intPart, fracPart = ''] = unsigned.split('.');
-      if (!Number.isFinite(exponent) || exponent < fracPart.length) return null;
+      if (!Number.isFinite(exponent) || exponent < fracPart.length || exponent - fracPart.length > 100) {
+        return null;
+      }
       const digits = (intPart + fracPart).replace(/^0+/, '') || '0';
       const result = BigNumber.from(digits).mul(BigNumber.from(10).pow(exponent - fracPart.length));
       return mantissa.startsWith('-') ? result.mul(-1) : result;
@@ -1178,26 +1328,41 @@ export function parseQRCode(code: string): { address: string; amount?: string; c
 
     if (trimmed.toLowerCase().startsWith('ethereum:')) {
       const withoutScheme = trimmed.slice('ethereum:'.length);
+      // Reject EIP-681 contract-call URIs (e.g. /transfer?address=...&uint256=...)
+      // so a token contract is never mistaken for a plain recipient address.
+      if (!withoutScheme || withoutScheme.includes('/')) return null;
       const [addrPart, queryPart] = withoutScheme.split('?');
+      if (!addrPart) return null;
       const [address, chainIdPart] = addrPart.split('@');
       if (!validateAddress(address)) return null;
 
       let chainId: number | undefined;
       if (chainIdPart) {
+        if (!/^\d+$/.test(chainIdPart)) return null;
         const parsedChainId = Number.parseInt(chainIdPart, 10);
-        if (Number.isFinite(parsedChainId) && parsedChainId > 0) chainId = parsedChainId;
+        if (!Number.isSafeInteger(parsedChainId) || parsedChainId <= 0) return null;
+        chainId = parsedChainId;
       }
 
       let amount: string | undefined;
       if (queryPart) {
         const params = new URLSearchParams(queryPart);
-        const valueParam = params.get('value') || params.get('amount');
-        if (valueParam) {
-          // ERC-681 encodes value in atomic units (wei), while older QR codes use a plain
-          // decimal token amount (e.g. value=1.5). Support both conventions.
-          const looksAtomic = /e/i.test(valueParam) || (/^\d+$/.test(valueParam) && valueParam.length >= 6);
-          const wei = looksAtomic ? parseAtomicWei(valueParam) : null;
-          amount = wei && wei.gte(0) ? ethers.utils.formatUnits(wei, 18) : valueParam;
+        if (
+          params.has('address') ||
+          params.has('uint256') ||
+          params.has('function') ||
+          params.has('amount') ||
+          !/^(?:value(?:=[^&]*)?)?$/.test(queryPart.trim())
+        ) {
+          return null;
+        }
+        const valueParam = (params.get('value') || '').trim();
+        if (params.has('value')) {
+          // EIP-681 defines `value` strictly in atomic wei. Never guess between wei and whole
+          // tokens based on digit length: a wrong guess can cost 10^12x of funds.
+          const wei = valueParam ? parseAtomicWei(valueParam) : null;
+          if (!wei || wei.lte(0) || wei.gt(ethers.constants.MaxUint256)) return null;
+          amount = ethers.utils.formatUnits(wei, 18);
         }
       }
 
@@ -1209,13 +1374,32 @@ export function parseQRCode(code: string): { address: string; amount?: string; c
 
     if (trimmed.includes(':') && trimmed.startsWith('0x')) {
       const [address, amount] = trimmed.split(':');
-      if (validateAddress(address)) return { address, amount };
+      if (validateAddress(address) && (!amount || /^\d+(?:\.\d+)?$/.test(amount.trim()))) {
+        const parsed: { address: string; amount?: string } = { address };
+        if (amount && amount.trim()) parsed.amount = amount.trim();
+        return parsed;
+      }
     }
 
     if (validateAddress(trimmed)) {
       return { address: trimmed };
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a block explorer transaction link only when the explorer base URL uses https:
+ * and the hash is a well-formed transaction hash. Blocks javascript:/data: link injection.
+ */
+export function safeExplorerTxUrl(explorer: string | undefined, txHash: string): string | null {
+  if (!explorer || !/^0x[0-9a-fA-F]{64}$/.test(txHash || '')) return null;
+  try {
+    const base = new URL(explorer.trim());
+    if (base.protocol !== 'https:') return null;
+    return `${base.origin}${base.pathname.replace(/\/+$/, '')}/tx/${txHash}`;
   } catch {
     return null;
   }
@@ -1253,6 +1437,8 @@ export function formatTimestamp(timestamp: number): string {
   return date.toLocaleDateString();
 }
 
+export const SWAP_QUOTE_TTL_MS = 90_000;
+
 export interface SwapQuote {
   fromToken: string;
   toToken: string;
@@ -1263,9 +1449,12 @@ export interface SwapQuote {
   feeRecipient: string;
   toAmount: string;
   minReceived: string;
-  priceImpact: number;
+  minReceivedWei: string;
+  priceImpact: number | null;
   route: string[];
-  estimatedGas: string;
+  estimatedGas: string | null;
+  createdAt: number;
+  v2Path?: string[];
   engine?: SwapEngine;
   feeTier?: number;
   routerAddress?: string;
@@ -1275,7 +1464,7 @@ export interface StakeInfo {
   validator: string;
   protocol: string;
   contractAddress: string;
-  apy: number;
+  apy: number | null;
   minStake: string;
 }
 
@@ -1463,6 +1652,12 @@ async function ensureTokenAllowance(
   if (approveReceipt.status !== 1) throw new Error(`Failed to approve ${label}`);
 }
 
+function resolveUniqueTokenBySymbol(tokens: Token[], symbol: string): Token | null {
+  if (!symbol) return null;
+  const matches = tokens.filter((t) => t.symbol === symbol);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export async function getSwapQuote(
   fromTokenSymbol: string,
   toTokenSymbol: string,
@@ -1478,25 +1673,38 @@ export async function getSwapQuote(
   if (!engine || !routerAddress || !wrappedAddress) return null;
   if (!fromTokenSymbol || !toTokenSymbol || fromTokenSymbol === toTokenSymbol) return null;
 
-  const numAmount = parseFloat(amount);
-  if (isNaN(numAmount) || numAmount <= 0) return null;
-
   try {
-    const tokens = getAllTokens(chainKey);
-    const fromToken = tokens.find((t) => t.symbol === fromTokenSymbol);
-    const toToken = tokens.find((t) => t.symbol === toTokenSymbol);
+    // Only curated, audited-list tokens may be swapped; unvetted custom/honeypot tokens are excluded.
+    const tokens = POPULAR_TOKENS[chainKey] || [];
+    const fromToken = resolveUniqueTokenBySymbol(tokens, fromTokenSymbol);
+    const toToken = resolveUniqueTokenBySymbol(tokens, toTokenSymbol);
     if (!fromToken || !toToken) return null;
+
+    let fromWei: BigNumber;
+    try {
+      fromWei = parsePositiveAmount(amount, fromToken.decimals);
+    } catch {
+      return null;
+    }
+    const normalizedAmount = ethers.utils.formatUnits(fromWei, fromToken.decimals);
 
     const fromAddress = isNativeTokenAddress(fromToken.address) ? wrappedAddress : fromToken.address;
     const toAddress = isNativeTokenAddress(toToken.address) ? wrappedAddress : toToken.address;
     if (fromAddress.toLowerCase() === toAddress.toLowerCase()) return null;
 
-    const feeBreakdown = calculateFeeBreakdown(amount, fromToken.decimals, chainKey, 'swap', senderAddress);
+    const feeBreakdown = calculateFeeBreakdown(
+      normalizedAmount,
+      fromToken.decimals,
+      chainKey,
+      'swap',
+      senderAddress
+    );
     if (feeBreakdown.netWei.lte(0)) return null;
 
     const safeSlippageBps = Math.max(1, Math.min(slippageBps, 5000));
     let amountOut: BigNumber;
     let feeTier: number | undefined;
+    let v2Path: string[] | undefined;
     let route: string[] = [fromTokenSymbol, toTokenSymbol];
 
     if (engine === 'v3') {
@@ -1515,6 +1723,7 @@ export async function getSwapQuote(
       });
       if (!best) return null;
       amountOut = best.amountOut;
+      v2Path = best.path;
       route = best.path.map((address) => {
         if (address.toLowerCase() === fromAddress.toLowerCase()) return fromTokenSymbol;
         if (address.toLowerCase() === toAddress.toLowerCase()) return toTokenSymbol;
@@ -1530,16 +1739,20 @@ export async function getSwapQuote(
     return {
       fromToken: fromTokenSymbol,
       toToken: toTokenSymbol,
-      fromAmount: amount,
+      fromAmount: normalizedAmount,
       netSwapAmount: feeBreakdown.netAmount,
       feeAmount: feeBreakdown.feeAmount,
       feePercent: feeBreakdown.feePercent,
       feeRecipient: feeBreakdown.recipient,
       toAmount: ethers.utils.formatUnits(amountOut, toToken.decimals),
       minReceived: ethers.utils.formatUnits(minOut, toToken.decimals),
-      priceImpact: engine === 'v3' ? 0.05 : 0.3,
+      minReceivedWei: minOut.toString(),
+      // Realized price impact and final gas depend on pool state at inclusion time; do not invent constants.
+      priceImpact: null,
       route,
-      estimatedGas: engine === 'v3' ? '0.0008' : '0.002',
+      estimatedGas: null,
+      createdAt: Date.now(),
+      v2Path,
       engine,
       feeTier,
       routerAddress,
@@ -1557,7 +1770,8 @@ export async function executeSwap(
   amount: string,
   chainKey: string,
   useTor: boolean = false,
-  slippageBps: number = 100
+  slippageBps: number = 100,
+  confirmedQuote?: SwapQuote
 ): Promise<TxExecutionResult> {
   const engine = getSwapEngine(chainKey);
   const routerAddress = SWAP_ROUTERS[chainKey];
@@ -1566,10 +1780,11 @@ export async function executeSwap(
     throw new Error(`Swaps are currently supported on: ${SUPPORTED_SWAP_CHAINS.join(', ')}`);
   }
 
-  const tokens = getAllTokens(chainKey);
+  // Restrict swaps to curated tokens so user-imported or spoofed tokens cannot enter DEX routes.
+  const tokens = POPULAR_TOKENS[chainKey] || [];
   const fromToken = tokens.find((t) => t.symbol === fromTokenSymbol);
   const toToken = tokens.find((t) => t.symbol === toTokenSymbol);
-  if (!fromToken || !toToken) throw new Error('Token details not found');
+  if (!fromToken || !toToken) throw new Error('Token details not found in curated list');
   if (fromTokenSymbol === toTokenSymbol) throw new Error('Cannot swap a token for itself');
 
   const fromIsNative = isNativeTokenAddress(fromToken.address);
@@ -1580,33 +1795,94 @@ export async function executeSwap(
     throw new Error('Wrapping or unwrapping the native asset is not supported as a swap');
   }
 
+  // Validate the confirmed quote offline before touching the network so stale, missing,
+  // or mismatched confirmations can never trigger provider calls or signing.
+  if (!confirmedQuote) {
+    throw new Error('A reviewed swap quote is required before execution. Please review a fresh quote.');
+  }
+  const quoteAge = Date.now() - confirmedQuote.createdAt;
+  if (!Number.isFinite(confirmedQuote.createdAt) || quoteAge > SWAP_QUOTE_TTL_MS || quoteAge < -30_000) {
+    throw new Error('The reviewed swap quote has expired (quotes are valid for 90 seconds). Get a fresh quote.');
+  }
+
+  const fromWei = parsePositiveAmount(amount, fromToken.decimals);
+  const normalizedAmount = ethers.utils.formatUnits(fromWei, fromToken.decimals);
+  if (!Number.isFinite(slippageBps) || slippageBps < 1 || slippageBps > 5000) {
+    throw new Error('Slippage tolerance is outside the permitted range (0.01% to 50%).');
+  }
+
   const provider = await getHealthyProvider(chainKey, useTor);
   const wallet = new ethers.Wallet(privateKey, provider);
 
-  const feeBreakdown = calculateFeeBreakdown(amount, fromToken.decimals, chainKey, 'swap', wallet.address);
+  const feeBreakdown = calculateFeeBreakdown(
+    normalizedAmount,
+    fromToken.decimals,
+    chainKey,
+    'swap',
+    wallet.address
+  );
   if (feeBreakdown.netWei.lte(0)) throw new Error('Swap amount is too small');
 
-  const safeSlippageBps = Math.max(1, Math.min(Math.floor(slippageBps), 5000));
-  const deadline = Math.floor(Date.now() / 1000) + 60 * 20;
+  const chain = getAllChains()[chainKey];
+  const deadline = Math.floor(Date.now() / 1000) + 60 * 10;
 
-  // Resolve a fresh on-chain route and minimum output right before executing.
-  let amountOutMin: BigNumber;
+  // WYSIWYS: execute only the confirmed route and minimum received; never silently re-route
+  // or lower the user's confirmed minimum output.
+  if (
+    confirmedQuote.fromToken !== fromTokenSymbol ||
+    confirmedQuote.toToken !== toTokenSymbol ||
+    confirmedQuote.fromAmount !== normalizedAmount ||
+    confirmedQuote.netSwapAmount !== feeBreakdown.netAmount ||
+    (confirmedQuote.routerAddress && confirmedQuote.routerAddress.toLowerCase() !== routerAddress.toLowerCase()) ||
+    (confirmedQuote.engine && confirmedQuote.engine !== engine)
+  ) {
+    throw new Error('Swap quote does not match the requested amount, pair, or platform fee. Review a new quote.');
+  }
+
+  const amountOutMin = confirmedQuote.minReceivedWei
+    ? BigNumber.from(confirmedQuote.minReceivedWei)
+    : ethers.utils.parseUnits(confirmedQuote.minReceived, toToken.decimals);
+  if (amountOutMin.lte(0)) throw new Error('Confirmed minimum received is zero; refusing to swap');
+
   let v2Path: string[] | null = null;
   let v3FeeTier: number | null = null;
 
   if (engine === 'v3') {
     const quoterAddress = V3_QUOTERS[chainKey];
     if (!quoterAddress) throw new Error('Quoter contract unavailable for this network');
-    const best = await findBestV3Quote(provider, quoterAddress, fromAddress, toAddress, feeBreakdown.netWei);
-    if (!best) throw new Error('No liquidity route found for this token pair');
-    v3FeeTier = best.feeTier;
-    amountOutMin = best.amountOut.mul(10000 - safeSlippageBps).div(10000);
+    const feeTier = Number(confirmedQuote.feeTier);
+    if (!UNISWAP_V3_FEE_TIERS.includes(feeTier)) {
+      throw new Error('Confirmed Uniswap V3 fee tier is invalid. Review a fresh quote.');
+    }
+    v3FeeTier = feeTier;
+    // Pre-approval market check: block before paying approval gas if market is already below confirmed minimum.
+    const freshBest = await findBestV3Quote(provider, quoterAddress, fromAddress, toAddress, feeBreakdown.netWei);
+    if (!freshBest || freshBest.amountOut.lt(amountOutMin)) {
+      throw new Error('Market output is already below your confirmed minimum received. Please review a fresh quote.');
+    }
   } else {
+    const candidatePath = confirmedQuote.v2Path || [fromAddress, toAddress];
+    if (
+      !Array.isArray(candidatePath) ||
+      candidatePath.length < 2 ||
+      candidatePath.length > 4 ||
+      !candidatePath.every((addr) => ethers.utils.isAddress(addr)) ||
+      candidatePath[0].toLowerCase() !== fromAddress.toLowerCase() ||
+      candidatePath[candidatePath.length - 1].toLowerCase() !== toAddress.toLowerCase()
+    ) {
+      throw new Error('Confirmed swap route is invalid. Review a fresh quote.');
+    }
+    v2Path = candidatePath;
     const readRouter = new ethers.Contract(routerAddress, UNISWAP_V2_ROUTER_ABI, provider);
-    const best = await findBestV2Route(readRouter, fromAddress, toAddress, wrappedAddress, feeBreakdown.netWei);
-    if (!best) throw new Error('No liquidity route found for this token pair');
-    v2Path = best.path;
-    amountOutMin = best.amountOut.mul(10000 - safeSlippageBps).div(10000);
+    try {
+      const amounts = (await readRouter.getAmountsOut(feeBreakdown.netWei, v2Path)) as BigNumber[];
+      if (amounts[amounts.length - 1].lt(amountOutMin)) {
+        throw new Error('Market output is already below your confirmed minimum received. Please review a fresh quote.');
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('confirmed minimum received')) throw e;
+      throw new Error('Unable to verify route liquidity right now. Transaction aborted before approval.');
+    }
   }
 
   // Pre-flight balance checks before requesting signatures or approvals.
@@ -1614,7 +1890,9 @@ export async function executeSwap(
   const estimatedUnits = BigNumber.from(engine === 'v3' ? 350000 : 260000);
   const feeData = await provider.getFeeData().catch(() => null);
   const gasPrice = feeData?.maxFeePerGas || feeData?.gasPrice || BigNumber.from(0);
-  const estimatedGasCost = gasPrice.mul(estimatedUnits);
+  // When a platform fee is enabled, budget gas for both the swap transaction and the
+  // follow-up fee transfer so the fee transfer does not fail solely from missing gas.
+  const estimatedGasCost = gasPrice.mul(estimatedUnits).mul(feeBreakdown.enabled ? 2 : 1);
 
   if (fromIsNative) {
     if (nativeBalance.lt(feeBreakdown.grossWei.add(estimatedGasCost))) {
@@ -1622,15 +1900,33 @@ export async function executeSwap(
     }
   } else {
     const chain = getAllChains()[chainKey];
-    if (nativeBalance.lt(estimatedGasCost)) {
-      throw new Error(`Insufficient ${chain?.symbol || 'native'} balance to cover network gas fees`);
-    }
     const tokenContract = new ethers.Contract(fromToken.address, ERC20_ABI, wallet);
-    const tokenBal = (await tokenContract.balanceOf(wallet.address)) as BigNumber;
+    const [tokenBal, currentAllowance] = (await Promise.all([
+      tokenContract.balanceOf(wallet.address),
+      tokenContract.allowance(wallet.address, routerAddress),
+    ])) as [BigNumber, BigNumber];
     if (tokenBal.lt(feeBreakdown.grossWei)) {
       throw new Error(`Insufficient ${fromToken.symbol} balance`);
     }
-    await ensureTokenAllowance(tokenContract, wallet.address, routerAddress, feeBreakdown.netWei, fromToken.symbol);
+
+    // Budget gas for the swap plus any required approval transaction(s) and the optional
+    // platform-fee transfer, so execution cannot stall halfway after paying for approvals.
+    const approvalTxCount = currentAllowance.gte(feeBreakdown.netWei)
+      ? 0
+      : currentAllowance.gt(0)
+        ? 2
+        : 1;
+    const totalTxCount = 1 + approvalTxCount + (feeBreakdown.enabled ? 1 : 0);
+    const totalGasCost = gasPrice.mul(estimatedUnits).mul(totalTxCount);
+    if (nativeBalance.lt(totalGasCost)) {
+      const approvalNote = approvalTxCount > 0 ? ' including token approval' : '';
+      throw new Error(
+        `Insufficient ${chain?.symbol || 'native'} balance to cover network gas fees${approvalNote}`
+      );
+    }
+    if (approvalTxCount > 0) {
+      await ensureTokenAllowance(tokenContract, wallet.address, routerAddress, feeBreakdown.netWei, fromToken.symbol);
+    }
   }
 
   let tx: ethers.ContractTransaction;
@@ -1651,7 +1947,7 @@ export async function executeSwap(
           amountOutMinimum: amountOutMin,
           sqrtPriceLimitX96: 0,
         },
-        { value: feeBreakdown.netWei }
+        { value: feeBreakdown.netWei, chainId: chain.chainId }
       )) as ethers.ContractTransaction;
     } else if (toIsNative) {
       // Swap to the router, then unwrap WETH9 directly to the user's wallet in one transaction.
@@ -1668,7 +1964,7 @@ export async function executeSwap(
         },
       ]);
       const unwrapData = v3Router.interface.encodeFunctionData('unwrapWETH9', [amountOutMin, wallet.address]);
-      tx = (await v3Router.multicall([swapData, unwrapData])) as ethers.ContractTransaction;
+      tx = (await v3Router.multicall([swapData, unwrapData], { chainId: chain.chainId })) as ethers.ContractTransaction;
     } else {
       tx = (await v3Router.exactInputSingle({
         tokenIn: fromAddress,
@@ -1679,7 +1975,7 @@ export async function executeSwap(
         amountIn: feeBreakdown.netWei,
         amountOutMinimum: amountOutMin,
         sqrtPriceLimitX96: 0,
-      })) as ethers.ContractTransaction;
+      }, { chainId: chain.chainId })) as ethers.ContractTransaction;
     }
   } else {
     const v2Router = new ethers.Contract(routerAddress, UNISWAP_V2_ROUTER_ABI, wallet);
@@ -1689,6 +1985,7 @@ export async function executeSwap(
       const method = isTraderJoe ? 'swapExactAVAXForTokens' : 'swapExactETHForTokens';
       tx = (await v2Router[method](amountOutMin, path, wallet.address, deadline, {
         value: feeBreakdown.netWei,
+        chainId: chain.chainId,
       })) as ethers.ContractTransaction;
     } else if (toIsNative) {
       const method = isTraderJoe ? 'swapExactTokensForAVAX' : 'swapExactTokensForETH';
@@ -1697,7 +1994,8 @@ export async function executeSwap(
         amountOutMin,
         path,
         wallet.address,
-        deadline
+        deadline,
+        { chainId: chain.chainId }
       )) as ethers.ContractTransaction;
     } else {
       tx = (await v2Router.swapExactTokensForTokens(
@@ -1705,7 +2003,8 @@ export async function executeSwap(
         amountOutMin,
         path,
         wallet.address,
-        deadline
+        deadline,
+        { chainId: chain.chainId }
       )) as ethers.ContractTransaction;
     }
   }
@@ -1726,10 +2025,13 @@ export async function executeSwap(
       feeTx = await wallet.sendTransaction({
         to: feeBreakdown.recipient,
         value: feeBreakdown.feeWei,
+        chainId: chain.chainId,
       });
     } else {
       const tokenContract = new ethers.Contract(fromToken.address, ERC20_ABI, wallet);
-      feeTx = await tokenContract.transfer(feeBreakdown.recipient, feeBreakdown.feeWei);
+      feeTx = await tokenContract.transfer(feeBreakdown.recipient, feeBreakdown.feeWei, {
+        chainId: chain.chainId,
+      });
     }
     return {
       hash: tx.hash,
@@ -1755,8 +2057,9 @@ export async function getStakeInfo(chainKey: string): Promise<StakeInfo[]> {
         validator: 'Lido',
         protocol: 'Lido Liquid Staking (stETH)',
         contractAddress: LIDO_STETH_ADDRESS,
-        apy: 3.3,
-        minStake: '0.001 ETH',
+        // Protocol yield changes continuously with network rewards; never hardcode a numeric APY promise.
+        apy: null,
+        minStake: 'None',
       },
     ];
   }
@@ -1775,21 +2078,35 @@ export async function stakeTokens(
   }
 
   const chain = getAllChains()[chainKey];
+  if (!chain || !chain.isEvm) {
+    throw new Error('Staking requires an EVM network');
+  }
+  const value = parsePositiveAmount(amount, chain.decimals);
+
   const provider = await getHealthyProvider(chainKey, useTor);
   const wallet = new ethers.Wallet(privateKey, provider);
-  const value = ethers.utils.parseUnits(amount, chain.decimals);
 
-  if (value.lte(0)) throw new Error('Stake amount must be greater than zero');
-  const balance = await provider.getBalance(wallet.address);
-  if (balance.lte(value)) {
+  const lido = new ethers.Contract(LIDO_STETH_ADDRESS, LIDO_ABI, wallet);
+  // Referral is attribution-only; pass zero address rather than coupling staking to send-fee config.
+  const referralAddress = ethers.constants.AddressZero;
+
+  const [balance, feeData, estimatedGas] = await Promise.all([
+    provider.getBalance(wallet.address),
+    provider.getFeeData(),
+    // A failed simulation aborts staking; never fall back to a guessed gas number.
+    lido.estimateGas.submit(referralAddress, { value }),
+  ]);
+  const gasPrice = feeData.maxFeePerGas || feeData.gasPrice || (await provider.getGasPrice());
+  const gasBudget = BigNumber.from(estimatedGas).mul(gasPrice);
+  if (balance.lt(value.add(gasBudget))) {
     throw new Error('Insufficient ETH balance for stake and gas');
   }
 
-  const lido = new ethers.Contract(LIDO_STETH_ADDRESS, LIDO_ABI, wallet);
-  const feeBreakdown = calculateFeeBreakdown(amount, chain.decimals, chainKey, 'send', wallet.address);
-  const referralAddress = feeBreakdown.recipient || ethers.constants.AddressZero;
-
-  const tx = (await lido.submit(referralAddress, { value })) as ethers.ContractTransaction;
+  const tx = (await lido.submit(referralAddress, {
+    value,
+    gasLimit: estimatedGas.mul(120).div(100),
+    chainId: chain.chainId,
+  })) as ethers.ContractTransaction;
   return { hash: tx.hash, status: 'pending' };
 }
 
@@ -1870,42 +2187,127 @@ export const DAPPS: Record<string, { name: string; url: string; category: string
 
 const CUSTOM_CHAINS_KEY = 'custom_chains';
 
+function validateCustomChainInput(chain: Omit<ChainConfig, 'isEvm'> & { isEvm?: boolean }): ChainConfig {
+  const rawName = (chain.name || '').trim();
+  const rawSymbol = (chain.symbol || '').trim();
+  const rawRpc = (chain.rpcUrl || '').trim();
+  if (!rawName || !rawSymbol || !rawRpc) {
+    throw new Error('Network name, currency symbol, and RPC URL are required');
+  }
+
+  let rpcUrl: URL;
+  try {
+    rpcUrl = new URL(rawRpc);
+  } catch {
+    throw new Error('RPC URL must be a valid https:// URL');
+  }
+  if (rpcUrl.protocol !== 'https:') {
+    throw new Error('Custom RPC URL must use https:// (plain HTTP is blocked to prevent traffic tampering)');
+  }
+  if (rpcUrl.username || rpcUrl.password) {
+    throw new Error('RPC URL must not contain embedded username/password credentials');
+  }
+
+  const chainId = Number(chain.chainId);
+  if (!/^[0-9]+$/.test(String(chain.chainId).trim()) || !Number.isSafeInteger(chainId) || chainId <= 0) {
+    throw new Error('Chain ID must be a positive integer (it is never defaulted to 1)');
+  }
+
+  const decimals = Number(chain.decimals ?? 18);
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new Error('Currency decimals must be an integer between 0 and 36');
+  }
+
+  const sanitizedName = rawName.replace(/[<>&"'`]/g, '').slice(0, 50);
+  const sanitizedSymbol = rawSymbol.replace(/[<>&"'`]/g, '').slice(0, 10);
+  if (!sanitizedName || !sanitizedSymbol) throw new Error('Network name or symbol is invalid');
+
+  let sanitizedExplorer = '';
+  const rawExplorer = (chain.explorer || '').trim();
+  if (rawExplorer) {
+    let explorerUrl: URL;
+    try {
+      explorerUrl = new URL(rawExplorer);
+    } catch {
+      throw new Error('Block explorer URL must be a valid https:// URL');
+    }
+    if (explorerUrl.protocol !== 'https:' || explorerUrl.username || explorerUrl.password) {
+      throw new Error('Block explorer URL must use https:// (javascript: and other schemes are rejected)');
+    }
+    sanitizedExplorer = explorerUrl.origin + explorerUrl.pathname.replace(/\/+$/, '');
+  }
+
+  return {
+    name: sanitizedName,
+    symbol: sanitizedSymbol,
+    rpcUrl: rpcUrl.toString(),
+    chainId,
+    explorer: sanitizedExplorer,
+    decimals,
+    isEvm: true,
+    isCustom: true,
+  };
+}
+
 export function getCustomChains(): Record<string, ChainConfig> {
   try {
     const saved = localStorage.getItem(CUSTOM_CHAINS_KEY);
-    return saved ? JSON.parse(saved) : {};
+    if (!saved) return {};
+    const parsed = JSON.parse(saved) as Record<string, ChainConfig>;
+    const valid: Record<string, ChainConfig> = {};
+    // Re-validate stored entries so previously saved unsafe URLs or chain IDs cannot enter active chains.
+    for (const [key, entry] of Object.entries(parsed || {})) {
+      if (!key.startsWith('custom_') || !entry || typeof entry !== 'object') continue;
+      try {
+        valid[key] = validateCustomChainInput(entry);
+      } catch {
+        // Drop invalid entries on load rather than exposing them to signing.
+      }
+    }
+    return valid;
   } catch {
     return {};
   }
 }
 
-export function addCustomChain(chain: Omit<ChainConfig, 'isEvm'> & { isEvm?: boolean }): void {
-  if (!chain.name || !chain.symbol || !chain.rpcUrl) return;
-  try {
-    const parsedUrl = new URL(chain.rpcUrl);
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') return;
-  } catch {
-    return;
-  }
-
-  const sanitizedName = chain.name.replace(/[<>&"'`]/g, '').slice(0, 50);
-  const sanitizedSymbol = chain.symbol.replace(/[<>&"'`]/g, '').slice(0, 10);
-  const sanitizedRpc = chain.rpcUrl.replace(/[<>&"'`]/g, '').slice(0, 200);
-  const sanitizedExplorer = chain.explorer?.replace(/[<>&"'`]/g, '').slice(0, 200) || '';
-
+export function addCustomChain(chain: Omit<ChainConfig, 'isEvm'> & { isEvm?: boolean }): ChainConfig {
+  const validated = validateCustomChainInput(chain);
   const customChains = getCustomChains();
-  const key = `custom_${sanitizedName.toLowerCase().replace(/\s+/g, '_')}`;
-  customChains[key] = {
-    name: sanitizedName,
-    symbol: sanitizedSymbol,
-    rpcUrl: sanitizedRpc,
-    chainId: chain.chainId || 1,
-    explorer: sanitizedExplorer,
-    decimals: chain.decimals || 18,
-    isEvm: true,
-    isCustom: true,
-  };
+  const key = `custom_${validated.name.toLowerCase().replace(/\s+/g, '_')}`;
+  if (Object.prototype.hasOwnProperty.call(CHAINS, key) || customChains[key]) {
+    throw new Error('A custom network with this name already exists. Remove it first to change its settings.');
+  }
+  customChains[key] = validated;
   localStorage.setItem(CUSTOM_CHAINS_KEY, JSON.stringify(customChains));
+  return validated;
+}
+
+/** Verifies a custom RPC endpoint is reachable and reports the exact expected chain ID. */
+export async function verifyCustomChainRpc(rpcUrl: string, expectedChainId: number): Promise<void> {
+  if (!Number.isSafeInteger(expectedChainId) || expectedChainId <= 0) {
+    throw new Error('Chain ID must be a positive integer');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`RPC endpoint returned HTTP ${response.status}`);
+    const body = (await response.json()) as { result?: unknown; error?: { message?: string } };
+    if (body.error) throw new Error(body.error.message || 'RPC returned an error');
+    const actual = typeof body.result === 'string' ? parseInt(body.result, 16) : Number(body.result);
+    if (!Number.isSafeInteger(actual) || actual !== expectedChainId) {
+      throw new Error(
+        `RPC chain ID verification failed: endpoint reports chain ${String(body.result)}, you entered ${expectedChainId}. Network not added.`
+      );
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function getSolanaBalance(address: string, useTor: boolean = false): Promise<string> {
@@ -1957,8 +2359,9 @@ export async function getTronBalance(address: string, useTor: boolean = false): 
 
 /**
  * Standard BIP-85 child mnemonic derivation.
- * Accepts a BIP-39 mnemonic (recommended, derives m/83696968'/39'/0'/{wordCount}'/{index}')
- * or a 32-byte hex master key. Uses HMAC-SHA512 with key "bip-entropy-from-k".
+ * Accepts a BIP-39 mnemonic, a BIP-32 extended root key (xprv...), or a 32-byte hex seed.
+ * Derives m/83696968'/39'/0'/{wordCount}'/{index}' and uses HMAC-SHA512 with key
+ * "bip-entropy-from-k" over the derived private key, matching the BIP-85 BIP39 test vectors.
  */
 export async function deriveBIP85Seed(
   mnemonicOrMasterHex: string,
@@ -1968,25 +2371,37 @@ export async function deriveBIP85Seed(
   if (!Number.isInteger(index) || index < 0 || index >= 0x80000000) {
     throw new Error('BIP-85 child index must be a non-negative integer < 2^31');
   }
+  if (wordCount !== 12 && wordCount !== 24) {
+    throw new Error('BIP-85 mnemonic word count must be 12 or 24');
+  }
 
-  let keyMaterial: Uint8Array;
+  let root: ethers.utils.HDNode;
   const trimmed = mnemonicOrMasterHex.trim();
-  if (isValidMnemonic(trimmed)) {
-    const root = ethers.utils.HDNode.fromMnemonic(trimmed);
-    const child = root.derivePath(`m/83696968'/39'/0'/${wordCount}'/${index}'`);
-    keyMaterial = ethers.utils.arrayify(child.privateKey);
+  const normalizedMnemonic = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  if (isValidMnemonic(normalizedMnemonic)) {
+    root = ethers.utils.HDNode.fromMnemonic(normalizedMnemonic);
+  } else if (/^(xprv|tprv)[0-9A-Za-z]+$/.test(trimmed)) {
+    try {
+      root = ethers.utils.HDNode.fromExtendedKey(trimmed);
+    } catch {
+      throw new Error('Invalid BIP-32 extended root key');
+    }
   } else {
     const hex = trimmed.startsWith('0x') ? trimmed : `0x${trimmed}`;
-    const raw = ethers.utils.arrayify(hex);
-    if (raw.length !== 32) {
-      throw new Error('Provide a valid BIP-39 mnemonic or 32-byte hex master key');
+    let raw: Uint8Array;
+    try {
+      raw = ethers.utils.arrayify(hex);
+    } catch {
+      throw new Error('Provide a valid BIP-39 mnemonic, xprv extended root key, or 32-byte hex seed');
     }
-    const indexBytes = new Uint8Array(4);
-    new DataView(indexBytes.buffer).setUint32(0, index, false);
-    keyMaterial = new Uint8Array(36);
-    keyMaterial.set(raw, 0);
-    keyMaterial.set(indexBytes, 32);
+    if (raw.length !== 32) {
+      throw new Error('Provide a valid BIP-39 mnemonic, xprv extended root key, or 32-byte hex seed');
+    }
+    root = ethers.utils.HDNode.fromSeed(raw);
   }
+
+  const child = root.derivePath(`m/83696968'/39'/0'/${wordCount}'/${index}'`);
+  const keyMaterial = ethers.utils.arrayify(child.privateKey);
 
   const hmacKeyBytes = toArrayBufferBytes(new TextEncoder().encode('bip-entropy-from-k'));
   const hmacKey = await crypto.subtle.importKey(
@@ -2134,17 +2549,50 @@ export function addCustomToken(chainKey: string, token: Token): void {
   if (!ethers.utils.isAddress(token.address)) {
     throw new Error('Invalid ERC-20 contract address');
   }
-  const saved = localStorage.getItem(CUSTOM_TOKENS_KEY);
-  const allTokens: Record<string, Token[]> = saved ? JSON.parse(saved) : {};
+  if (isNativeTokenAddress(token.address)) {
+    throw new Error('Native asset cannot be imported as an ERC-20 token');
+  }
+  const symbol = token.symbol.trim();
+  const name = token.name.trim();
+  if (!symbol || !name) {
+    throw new Error('Token symbol and name are required');
+  }
+  const decimals = Number(token.decimals);
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new Error('Token decimals must be an integer between 0 and 36');
+  }
+  const normalizedAddress = ethers.utils.getAddress(token.address);
+  const existingTokens = getAllTokens(chainKey);
+  const symbolConflict = existingTokens.find(
+    (t) =>
+      t.symbol.trim().toUpperCase() === symbol.toUpperCase() &&
+      t.address.toLowerCase() !== normalizedAddress.toLowerCase()
+  );
+  if (symbolConflict) {
+    throw new Error(
+      `A token with symbol ${symbol} already exists on this network at ${formatAddress(symbolConflict.address)}`
+    );
+  }
+
+  let allTokens: Record<string, Token[]> = {};
+  try {
+    const saved = localStorage.getItem(CUSTOM_TOKENS_KEY);
+    if (saved) allTokens = JSON.parse(saved) as Record<string, Token[]>;
+  } catch {
+    allTokens = {};
+  }
   if (!allTokens[chainKey]) {
     allTokens[chainKey] = [];
   }
   allTokens[chainKey] = allTokens[chainKey].filter(
-    (t) => t.address.toLowerCase() !== token.address.toLowerCase()
+    (t) => t.address.toLowerCase() !== normalizedAddress.toLowerCase()
   );
   allTokens[chainKey].push({
     ...token,
-    address: ethers.utils.getAddress(token.address),
+    symbol,
+    name,
+    decimals,
+    address: normalizedAddress,
   });
   localStorage.setItem(CUSTOM_TOKENS_KEY, JSON.stringify(allTokens));
 }
@@ -2165,7 +2613,12 @@ export function removeCustomToken(chainKey: string, tokenAddress: string): void 
 }
 
 export function getAllTokens(chainKey: string): Token[] {
-  return [...(POPULAR_TOKENS[chainKey] || []), ...getCustomTokens(chainKey)];
+  const byAddress = new Map<string, Token>();
+  for (const token of [...(POPULAR_TOKENS[chainKey] || []), ...getCustomTokens(chainKey)]) {
+    if (!token || typeof token.address !== 'string') continue;
+    byAddress.set(token.address.toLowerCase(), token);
+  }
+  return Array.from(byAddress.values());
 }
 
 export function removeCustomChain(chainKey: string): void {

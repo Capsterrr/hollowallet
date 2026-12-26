@@ -24,8 +24,8 @@ export interface WalletContextType {
   lastSyncedAt: number | null;
   clearError: () => void;
   unlockWallet: (pin: string) => Promise<boolean>;
-  setupPin: (pin: string, duressPin?: string) => Promise<void>;
-  changePin: (currentPin: string, newPin: string) => Promise<boolean>;
+  setupPin: (pin: string, duressPin?: string, initialWallets?: WalletData[]) => Promise<void>;
+  changePin: (currentPin: string, newPin: string) => Promise<void>;
   setIncognitoMode: (active: boolean) => void;
   setAutoLockMinutes: (minutes: number) => void;
   createWallet: (name?: string, wordCount?: 12 | 24) => Promise<WalletData | null>;
@@ -40,7 +40,7 @@ export interface WalletContextType {
   refreshTorStatus: () => Promise<boolean>;
   disconnect: () => void;
   wipeAllData: () => void;
-  addChain: (chain: ChainConfig) => void;
+  addChain: (chain: ChainConfig) => ChainConfig;
   removeChain: (key: string) => void;
   importCustomToken: (address: string, symbol: string, decimals: number, name: string) => Promise<void>;
   deleteCustomToken: (address: string) => void;

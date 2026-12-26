@@ -37,9 +37,11 @@ import { useWallet } from '../context/useWallet';
 import {
   generateMnemonic,
   walletFromMnemonic,
+  walletFromPrivateKey,
   deriveBIP85Seed,
   reconstructMnemonic,
   isValidMnemonic,
+  type WalletData,
 } from '../utils/crypto';
 import {
   COLORS,
@@ -72,6 +74,7 @@ interface PendingImportPayload {
 
 export function WelcomeScreen() {
   const {
+    wallets,
     importWallet,
     importFromPrivateKey,
     unlockWallet,
@@ -122,11 +125,7 @@ export function WelcomeScreen() {
   const [seedPhraseConfirmed, setSeedPhraseConfirmed] = useState(false);
   const [verifyIndices, setVerifyIndices] = useState<[number, number]>([0, 1]);
   const [verifyWords, setVerifyWords] = useState<[string, string]>(['', '']);
-  const [newWalletData, setNewWalletData] = useState<{
-    address: string;
-    mnemonic: string;
-    privateKey: string;
-  } | null>(null);
+  const [newWalletData, setNewWalletData] = useState<WalletData | null>(null);
   const [pendingImport, setPendingImport] = useState<PendingImportPayload | null>(null);
 
   // Keypad Shuffling state
@@ -211,35 +210,37 @@ export function WelcomeScreen() {
         mnemonic = await deriveBIP85Seed(bip85MasterInput, bip85Index, wordCount);
       }
 
-      const walletData = walletFromMnemonic(mnemonic);
-      setNewWalletData({
-        address: walletData.address,
-        mnemonic: walletData.mnemonic || mnemonic,
-        privateKey: walletData.privateKey,
-      });
+      const nextWalletName = `Wallet ${wallets.length + 1}`;
+      const walletData = walletFromMnemonic(mnemonic, nextWalletName);
+      setNewWalletData(walletData);
       prepareSeedVerification(mnemonic);
-
-      if (hasPinConfigured) {
-        setShowSeedPhrase(true);
-      } else {
-        setShowPinSetup(true);
-      }
+      // Show the seed backup first. PIN setup and encrypted persistence happen only
+      // after the user verifies the backup, so a cancelled setup never leaves a PIN
+      // configured without a recoverable wallet.
+      setShowSeedPhrase(true);
     } catch (e) {
       setPinError(e instanceof Error ? e.message : 'Generation failed');
     }
   };
 
+  const resetPinSetupFields = () => {
+    setPin('');
+    setConfirmPin('');
+    setDuressPin('');
+    setPinError('');
+  };
+
   const handleSetupPinAndContinue = async () => {
-    if (pin.length < 4) {
-      setPinError('PIN must be at least 4 digits');
+    if (!/^\d{6}$/.test(pin)) {
+      setPinError('Master PIN must be exactly 6 digits');
       return;
     }
     if (pin !== confirmPin) {
       setPinError('PINs do not match');
       return;
     }
-    if (duressPin && duressPin.length < 4) {
-      setPinError('Duress PIN must be at least 4 digits if provided');
+    if (duressPin && !/^\d{6}$/.test(duressPin)) {
+      setPinError('Duress PIN must be exactly 6 digits if provided');
       return;
     }
     if (duressPin && duressPin === pin) {
@@ -247,38 +248,53 @@ export function WelcomeScreen() {
       return;
     }
 
-    localStorage.setItem('antiPhishEmoji', phishEmoji);
-    localStorage.setItem('antiPhishPhrase', phishPhrase.trim() || 'Secure Session');
-
-    await setupPin(pin, duressPin || undefined);
-
-    setPin('');
-    setConfirmPin('');
-    setDuressPin('');
-    setPinError('');
-    setShowPinSetup(false);
-
-    if (pendingImport) {
-      try {
+    let initialWallet: WalletData | null = null;
+    try {
+      if (pendingImport) {
         if (pendingImport.kind === 'mnemonic') {
-          await importWallet(pendingImport.value, undefined, pendingImport.derivationPath);
+          initialWallet = walletFromMnemonic(
+            pendingImport.value,
+            `Wallet ${wallets.length + 1}`,
+            pendingImport.derivationPath
+          );
         } else {
-          await importFromPrivateKey(pendingImport.value);
+          initialWallet = walletFromPrivateKey(pendingImport.value, `Wallet ${wallets.length + 1}`);
         }
-        setPendingImport(null);
-      } catch (e) {
-        setPinError(e instanceof Error ? e.message : 'Import failed');
+      } else if (newWalletData) {
+        initialWallet = newWalletData;
+      } else {
+        setPinError('No pending wallet to secure. Start again.');
+        return;
       }
-      return;
-    }
 
-    if (newWalletData) {
-      setShowSeedPhrase(true);
+      const antiPhishEmojiValue = phishEmoji;
+      const antiPhishPhraseValue = phishPhrase.trim() || 'Secure Session';
+
+      // Persist encrypted vault + PIN hashes atomically before committing any UI state.
+      await setupPin(pin, duressPin || undefined, [initialWallet]);
+
+      // Anti-phishing display hints are cosmetic; never report PIN setup as failed if only these writes fail.
+      try {
+        localStorage.setItem('antiPhishEmoji', antiPhishEmojiValue);
+        localStorage.setItem('antiPhishPhrase', antiPhishPhraseValue);
+      } catch {
+        // Ignore: the PIN and encrypted vault are already safely persisted.
+      }
+
+      resetPinSetupFields();
+      setShowPinSetup(false);
+      setPendingImport(null);
+      setNewWalletData(null);
+      setShowSeedPhrase(false);
+      setSeedPhraseConfirmed(false);
+    } catch (e) {
+      // setupPin rolls back on storage failure; keep the dialog open and the pending wallet intact for retry.
+      setPinError(e instanceof Error ? e.message : 'Failed to configure PIN');
     }
   };
 
   const handleConfirmSeedPhrase = async () => {
-    if (!newWalletData) return;
+    if (!newWalletData?.mnemonic) return;
     const words = newWalletData.mnemonic.trim().split(/\s+/);
     const expectedA = words[verifyIndices[0]]?.toLowerCase();
     const expectedB = words[verifyIndices[1]]?.toLowerCase();
@@ -292,8 +308,16 @@ export function WelcomeScreen() {
       return;
     }
 
+    if (!hasPinConfigured) {
+      // Defer PIN setup until after backup verification; complete both atomically.
+      setShowSeedPhrase(false);
+      setShowPinSetup(true);
+      setPinError('');
+      return;
+    }
+
     try {
-      await importWallet(newWalletData.mnemonic, undefined, useCustomPath ? customPath : undefined);
+      await importWallet(newWalletData.mnemonic, newWalletData.name);
       setShowSeedPhrase(false);
       setNewWalletData(null);
       setSeedPhraseConfirmed(false);
@@ -343,6 +367,7 @@ export function WelcomeScreen() {
       if (!payload) return;
 
       if (!hasPinConfigured) {
+        setNewWalletData(null);
         setPendingImport(payload);
         setShowPinSetup(true);
         return;
@@ -603,7 +628,7 @@ export function WelcomeScreen() {
   }
 
   const displayError = pinError || error;
-  const seedWordsList = newWalletData ? newWalletData.mnemonic.trim().split(/\s+/) : [];
+  const seedWordsList = newWalletData?.mnemonic ? newWalletData.mnemonic.trim().split(/\s+/) : [];
 
   return (
     <Box
@@ -1085,11 +1110,21 @@ export function WelcomeScreen() {
             startIcon={seedCopied ? <Check /> : <ContentCopy />}
             onClick={() => {
               if (!newWalletData?.mnemonic) return;
-              void navigator.clipboard.writeText(newWalletData.mnemonic);
+              const mnemonicToCopy = newWalletData.mnemonic;
+              void navigator.clipboard.writeText(mnemonicToCopy);
               setSeedCopied(true);
               setTimeout(() => {
-                void navigator.clipboard.writeText('');
-                setSeedCopied(false);
+                void (async () => {
+                  try {
+                    const current = await navigator.clipboard.readText();
+                    if (current.trim().toLowerCase() === mnemonicToCopy.trim().toLowerCase()) {
+                      await navigator.clipboard.writeText('');
+                    }
+                  } catch {
+                    // Do not clear the clipboard if its contents cannot be verified.
+                  }
+                  setSeedCopied(false);
+                })();
               }, 30000);
             }}
             sx={{ color: '#B9CBFF', textTransform: 'none', mb: 2 }}
@@ -1153,6 +1188,7 @@ export function WelcomeScreen() {
             onClick={() => {
               setShowSeedPhrase(false);
               setNewWalletData(null);
+              setSeedPhraseConfirmed(false);
               setPinError('');
             }}
             sx={{ color: '#8D9EC9', borderRadius: '12px' }}
@@ -1177,10 +1213,9 @@ export function WelcomeScreen() {
         onClose={() => {
           setShowPinSetup(false);
           setPendingImport(null);
-          setPin('');
-          setConfirmPin('');
-          setDuressPin('');
-          setPinError('');
+          setNewWalletData(null);
+          setSeedPhraseConfirmed(false);
+          resetPinSetupFields();
         }}
         maxWidth="sm"
         fullWidth
@@ -1188,7 +1223,7 @@ export function WelcomeScreen() {
       >
         <DialogTitle sx={{ color: '#fff', textAlign: 'center' }}>
           <Pin sx={{ fontSize: 38, color: '#6E8DF3', mb: 1 }} />
-          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          <Typography variant="h5" component="span" sx={{ fontWeight: 700, display: 'block' }}>
             Security Configuration
           </Typography>
         </DialogTitle>
@@ -1199,7 +1234,7 @@ export function WelcomeScreen() {
             </Typography>
             <TextField
               type="password"
-              label="Master PIN (4-6 digits)"
+              label="Master PIN (6 digits)"
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
               fullWidth
@@ -1231,7 +1266,7 @@ export function WelcomeScreen() {
             </Typography>
             <TextField
               type="password"
-              label="Decoy Unlock PIN (4-6 digits)"
+              label="Decoy Unlock PIN (6 digits)"
               value={duressPin}
               onChange={(e) => setDuressPin(e.target.value.replace(/\D/g, ''))}
               fullWidth
@@ -1291,7 +1326,9 @@ export function WelcomeScreen() {
             onClick={() => {
               setShowPinSetup(false);
               setPendingImport(null);
-              setPinError('');
+              setNewWalletData(null);
+              setSeedPhraseConfirmed(false);
+              resetPinSetupFields();
             }}
             sx={{ color: '#8D9EC9', borderRadius: '12px' }}
           >

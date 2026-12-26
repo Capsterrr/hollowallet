@@ -32,5 +32,3 @@ dist-ssr
 
 # Deployment scripts (may contain API keys)
 deploy.ps1
-
-.vercel

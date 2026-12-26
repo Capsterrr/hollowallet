@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { WalletProvider } from '../context/WalletContext';
 import { useWallet } from '../context/useWallet';
 import { WelcomeScreen } from './WelcomeScreen';
-import { encryptWallet, hashPin, walletFromMnemonic } from '../utils/crypto';
+import { decryptWallet, encryptWallet, hashPin, walletFromMnemonic } from '../utils/crypto';
 
 vi.mock('../utils/crypto', async (importOriginal) => {
   const actual = (await importOriginal()) as typeof import('../utils/crypto');
@@ -62,5 +62,64 @@ describe('WelcomeScreen PIN Unlock Integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('unlocked-wallet')).toHaveTextContent('Unlocked Vault');
     });
+  });
+
+  it('backs up the seed, requires backup verification, then persists the wallet atomically with a 6-digit PIN', async () => {
+    render(
+      <WalletProvider>
+        <UnlockProbe />
+      </WalletProvider>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate Encrypted Wallet/i }));
+    const seedDialog = await screen.findByRole('dialog');
+
+    const numbers = within(seedDialog).getAllByText(/^\d+\.$/);
+    const words = numbers.map((num) => num.nextElementSibling?.textContent?.trim() || '');
+    expect(words).toHaveLength(12);
+
+    // No PIN or vault should be written before backup verification completes.
+    expect(localStorage.getItem('walletPinHash')).toBeNull();
+    expect(localStorage.getItem('wallets')).toBeNull();
+
+    const verifyLabel = within(seedDialog).getByText(/Verify backup:/).textContent || '';
+    const indices = Array.from(verifyLabel.matchAll(/Word #(\d+)/g)).map((m) => Number(m[1]));
+    expect(indices).toHaveLength(2);
+
+    fireEvent.change(within(seedDialog).getByLabelText(`Word #${indices[0]}`), {
+      target: { value: words[indices[0] - 1] },
+    });
+    fireEvent.change(within(seedDialog).getByLabelText(`Word #${indices[1]}`), {
+      target: { value: words[indices[1] - 1] },
+    });
+    fireEvent.click(within(seedDialog).getByRole('checkbox'));
+    fireEvent.click(within(seedDialog).getByRole('button', { name: 'Activate Wallet' }));
+
+    const securityTitle = await screen.findByText('Security Configuration', {}, { timeout: 10000 });
+    const pinDialog = securityTitle.closest('[role="dialog"]') as HTMLElement;
+    fireEvent.change(within(pinDialog).getByLabelText('Master PIN (6 digits)'), {
+      target: { value: '135790' },
+    });
+    fireEvent.change(within(pinDialog).getByLabelText('Confirm Master PIN'), {
+      target: { value: '135790' },
+    });
+    fireEvent.click(within(pinDialog).getByRole('button', { name: /Save Security Credentials/i }));
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('unlocked-wallet')).toHaveTextContent('Wallet 1');
+      },
+      { timeout: 10000 }
+    );
+
+    const pinHash = localStorage.getItem('walletPinHash');
+    const vault = localStorage.getItem('wallets');
+    expect(pinHash).toBeTruthy();
+    expect(vault).toBeTruthy();
+    expect(await hashPin('135790')).not.toBe(pinHash);
+    const decrypted = JSON.parse(await decryptWallet(vault as string, '135790'));
+    expect(decrypted).toHaveLength(1);
+    expect(decrypted[0].name).toBe('Wallet 1');
+    expect(decrypted[0].mnemonic).toBe(words.join(' '));
   });
 });

@@ -55,10 +55,13 @@ export const FEE_COLLECTION_ADDRESSES: FeeCollectionAddresses = {
 
 export const MAX_FEE_BPS = 500; // Hard safety ceiling of 5.00%
 
-function parseBps(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw === '') return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+export function parseBps(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const trimmed = raw.trim();
+  // Strict integer syntax only: never silently accept strings like "30abc" or "1e2".
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return 0;
   return Math.min(parsed, MAX_FEE_BPS);
 }
 
@@ -96,6 +99,8 @@ export function isValidFeeRecipientForChain(address: string, chainKey: string): 
   if (!trimmed) return false;
 
   if (!NON_EVM_CHAINS.has(chainKey)) {
+    // A zero-address recipient is valid syntax but would burn platform fees permanently.
+    if (trimmed.toLowerCase() === ethers.constants.AddressZero.toLowerCase()) return false;
     return ethers.utils.isAddress(trimmed);
   }
   if (chainKey === 'bitcoin') {
